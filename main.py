@@ -56,7 +56,7 @@ gamerule = {
 
 settings = {
     "gui_size": 2,
-    "simulate_distance": 12,
+    "simulate_distance": 8,
 }
 
 def cube_vertices(x, y, z, n):
@@ -359,8 +359,14 @@ class Window(pyglet.window.Window):
         self.vao_id = {}
         self.vbo_size = {}
         self.vbo_reserve_size = {}
+        self.lod_vbo_id = {}
+        self.lod_vao_id = {}
+        self.lod_vbo_size = {}
+        self.lod_vbo_reserve_size = {}
         # 函数字典
-        self.functions = {"update_vbo_data": self.update_vbo_data, "set_schedule": self.set_schedule, "init_done": self.init_done}
+        self.functions = {"update_vbo_data": self.update_vbo_data, "set_schedule": self.set_schedule, "init_done": self.init_done,
+                          "update_lod_data": self.update_lod_data, "remove_lod_data": self.remove_lod_data,
+                          "show_sector": self.show_sector, "hide_sector": self.hide_sector}
         # 生成天空盒顶点数据
         vertex = []
         x, y, z = 0, 0, 0
@@ -410,28 +416,38 @@ class Window(pyglet.window.Window):
     def save_and_return(self):
         self.on_close()
 
+    def show_sector(self, x, y):
+        vbo_id = GLuint(0)
+        vao_id = GLuint(0)
+        glGenBuffers(1, ctypes.byref(vbo_id))
+        glGenVertexArrays(1, ctypes.byref(vao_id))
+        self.vbo_id[(x, y)] = vbo_id
+        self.vao_id[(x, y)] = vao_id
+        self.vbo_reserve_size[(x, y)] = 0
+        glBindVertexArray(vao_id)
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
+        # a_pos (location 0)
+        glEnableVertexAttribArray(0)
+        # a_tex_coords (location 1)
+        glEnableVertexAttribArray(1)
+        # draw_flag (location 2)
+        glEnableVertexAttribArray(2)
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(0 * 4))
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(3 * 4))
+        glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(6 * 4))
+        glBindVertexArray(0)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        self.update_vbo_data(x, y)
+
+    def hide_sector(self, x, y):
+        glDeleteBuffers(1, self.vbo_id[(x, y)])
+        glDeleteVertexArrays(1, self.vao_id[(x, y)])
+        del self.vbo_id[(x, y)]
+        del self.vao_id[(x, y)]
+        del self.vbo_size[(x, y)]
+        del self.vbo_reserve_size[(x, y)]
+
     def update_vbo_data(self, x, y):
-        if (x, y) not in self.vbo_id:
-            vbo_id = GLuint(0)
-            vao_id = GLuint(0)
-            glGenBuffers(1, ctypes.byref(vbo_id))
-            glGenVertexArrays(1, ctypes.byref(vao_id))
-            self.vbo_id[(x, y)] = vbo_id
-            self.vao_id[(x, y)] = vao_id
-            self.vbo_reserve_size[(x, y)] = 0
-            glBindVertexArray(vao_id)
-            glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
-            # a_pos (location 0)
-            glEnableVertexAttribArray(0)
-            # a_tex_coords (location 1)
-            glEnableVertexAttribArray(1)
-            # draw_flag (location 2)
-            glEnableVertexAttribArray(2)
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(0 * 4))
-            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(3 * 4))
-            glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(6 * 4))
-            glBindVertexArray(0)
-            glBindBuffer(GL_ARRAY_BUFFER, 0)
         vbo_id = self.vbo_id[(x, y)]
         glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
         self.world.lock_sector_vertex_data_struct_mutex(x, y)
@@ -448,6 +464,53 @@ class Window(pyglet.window.Window):
         self.world.unlock_sector_vertex_data_struct_mutex(x, y)
         glBindBuffer(GL_ARRAY_BUFFER, 0)
         self.vbo_size[(x, y)] = data[1] // 7
+
+    def update_lod_data(self, x, y):
+        if (x, y) not in self.lod_vbo_id:
+            vbo_id = GLuint(0)
+            vao_id = GLuint(0)
+            glGenBuffers(1, ctypes.byref(vbo_id))
+            glGenVertexArrays(1, ctypes.byref(vao_id))
+            self.lod_vbo_id[(x, y)] = vbo_id
+            self.lod_vao_id[(x, y)] = vao_id
+            self.lod_vbo_reserve_size[(x, y)] = 0
+            glBindVertexArray(vao_id)
+            glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
+            # a_pos (location 0)
+            glEnableVertexAttribArray(0)
+            # a_tex_coords (location 1)
+            glEnableVertexAttribArray(1)
+            # draw_flag (location 2)
+            glEnableVertexAttribArray(2)
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(0 * 4))
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(3 * 4))
+            glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(6 * 4))
+            glBindVertexArray(0)
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+        vbo_id = self.lod_vbo_id[(x, y)]
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
+        #print(f"\n\n{(x, y)}\n\n")
+        self.world.lock_lod_vbo_mutex()
+        data = self.world.get_lod_vbo_data_ptr(x, y)
+        data_ptr = ctypes.cast(data[0], ctypes.POINTER(GLfloat))
+        if (data[1] > self.lod_vbo_reserve_size[(x, y)]):
+            self.lod_vbo_reserve_size[(x, y)] = int(data[1] * 1.2)
+            glBufferData(GL_ARRAY_BUFFER, self.lod_vbo_reserve_size[(x, y)] * ctypes.sizeof(GLfloat), None, GL_DYNAMIC_DRAW)
+        elif (data[1] * 1.5 < self.lod_vbo_reserve_size[(x, y)]):
+            self.lod_vbo_reserve_size[(x, y)] = int(data[1] * 1.2)
+            glBufferData(GL_ARRAY_BUFFER, self.lod_vbo_reserve_size[(x, y)] * ctypes.sizeof(GLfloat), None, GL_DYNAMIC_DRAW)
+        glBufferSubData(GL_ARRAY_BUFFER, 0, data[1] * ctypes.sizeof(GLfloat), data_ptr)
+        self.world.unlock_lod_vbo_mutex()
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        self.lod_vbo_size[(x, y)] = data[1] // 7
+
+    def remove_lod_data(self, x, y):
+        glDeleteBuffers(1, self.lod_vbo_id[(x, y)])
+        glDeleteVertexArrays(1, self.lod_vao_id[(x, y)])
+        del self.lod_vbo_id[(x, y)]
+        del self.lod_vao_id[(x, y)]
+        del self.lod_vbo_size[(x, y)]
+        del self.lod_vbo_reserve_size[(x, y)]
 
     def set_exclusive_mouse(self, exclusive):
         """ If `exclusive` is True, the game will capture the mouse, if False
@@ -519,7 +582,7 @@ class Window(pyglet.window.Window):
             else:
                 for i in range(1, len(operation)):
                     operation[i] = int(operation[i])
-            if operation[0] == 'update_vbo_data':
+            if operation[0] in ("update_vbo_data", "show_sector"):
                 x, y = operation[1:]
                 if (x, y) not in done_vbo_updates:
                     done_vbo_updates.add((x, y))
@@ -861,7 +924,7 @@ class Window(pyglet.window.Window):
         glViewport(0, 0, max(1, viewport[0]), max(1, viewport[1]))
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
-        gluPerspective(100.0, width / float(height), 0.05, 16 * self.render_distance + 16)
+        gluPerspective(100.0, width / float(height), 0.05, 16 * 128)
         glMatrixMode(GL_MODELVIEW)
         glLoadIdentity()
         x, y = self.rotation
@@ -919,17 +982,26 @@ class Window(pyglet.window.Window):
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D_ARRAY, tex_array_id)
         self.block_shader.bind(
-            u_render_distance=(float(self.render_distance * 16 - 16), ),
+            u_render_distance=(float(128 * 16 - 16), ),
             u_position=self.position, u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
             u_player_sky_light=(player_sky_light, ),
             u_in_liquid=(float(int(intersect_blocks == 9)), ),
         )
         glDepthFunc(GL_LEQUAL)
+        # 渲染实际的区块
         for key in self.vao_id:
-            if (sector[0] - key[0]) ** 2 + (sector[1] - key[1]) ** 2 > self.render_distance ** 2:
-                continue
             glBindVertexArray(self.vao_id[key])
             glDrawArrays(GL_QUADS, 0, self.vbo_size[key])
+        self.block_shader.bind(
+            u_render_distance=(float(128 * 16 - 16), ),
+            u_position=self.position, u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
+            u_player_sky_light=(player_sky_light, ),
+            u_in_liquid=(float(int(intersect_blocks == 9)), ),
+        )
+        # 渲染lod假区块
+        for key in self.lod_vao_id:
+            glBindVertexArray(self.lod_vao_id[key])
+            glDrawArrays(GL_QUADS, 0, self.lod_vbo_size[key])
         glBindVertexArray(0)
         glBindTexture(GL_TEXTURE_2D_ARRAY, 0)
         self.block_shader.unbind()
