@@ -511,6 +511,7 @@ class Window(pyglet.window.Window):
         del self.lod_vao_id[(x, y)]
         del self.lod_vbo_size[(x, y)]
         del self.lod_vbo_reserve_size[(x, y)]
+        self.world.remove_lod_data(x, y)
 
     def set_exclusive_mouse(self, exclusive):
         """ If `exclusive` is True, the game will capture the mouse, if False
@@ -924,7 +925,7 @@ class Window(pyglet.window.Window):
         glViewport(0, 0, max(1, viewport[0]), max(1, viewport[1]))
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
-        gluPerspective(100.0, width / float(height), 0.05, 16 * 128)
+        gluPerspective(100.0, width / float(height), 0.1, 16 * 256)
         glMatrixMode(GL_MODELVIEW)
         glLoadIdentity()
         x, y = self.rotation
@@ -982,7 +983,7 @@ class Window(pyglet.window.Window):
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D_ARRAY, tex_array_id)
         self.block_shader.bind(
-            u_render_distance=(float(128 * 16 - 16), ),
+            u_render_distance=(float(256 * 16 - 16), ),
             u_position=self.position, u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
             u_player_sky_light=(player_sky_light, ),
             u_in_liquid=(float(int(intersect_blocks == 9)), ),
@@ -993,7 +994,7 @@ class Window(pyglet.window.Window):
             glBindVertexArray(self.vao_id[key])
             glDrawArrays(GL_QUADS, 0, self.vbo_size[key])
         self.block_shader.bind(
-            u_render_distance=(float(128 * 16 - 16), ),
+            u_render_distance=(float(256 * 16 - 16), ),
             u_position=self.position, u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
             u_player_sky_light=(player_sky_light, ),
             u_in_liquid=(float(int(intersect_blocks == 9)), ),
