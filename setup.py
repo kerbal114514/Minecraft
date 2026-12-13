@@ -18,7 +18,7 @@ ext_modules = [
         library_dirs=[FASTNOISE2_LIB_DIR],
         # 3. 指定要链接的库名 (不需要加 lib 前缀和 .a/.lib 后缀)
         libraries=["FastNoise"],
-        extra_compile_args=(["/utf-8"] if sys.platform == 'win32' else ['-Wall', '-Wextra'])
+        extra_compile_args=(["/utf-8"] if sys.platform == 'win32' else ['-Wall', '-Wextra', '-ffast-math'])
     ),
 ]
 

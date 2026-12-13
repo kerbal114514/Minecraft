@@ -269,7 +269,7 @@ class World {
 private:
     boost::unordered_flat_map<Sector_pos, Sector *, Sector_pos_hash> world;
     boost::unordered_flat_map<Sector_pos, std::vector<Block_pos>, Sector_pos_hash> full_light_calc_flag;
-    int simulate_distance;
+    int simulate_distance, lod_distance;
     std::vector<Sector_pos> simulate_sectors, decorate_sectors, generate_holes_sectors;
     boost::unordered_flat_set<Sector_pos, Sector_pos_hash> decorate_sectors_set;
     std::atomic<double> position_x, position_y, position_z;
@@ -324,7 +324,7 @@ private:
 
 public:
     std::list<std::string> operations;  // 双链表，可以O(1)连接两个链表，在generate_sector中使用
-    World(int seed_arg, int simulate_distance_arg);
+    World(int seed_arg, int simulate_distance_arg, int lod_distance_arg);
     ~World();
     inline void update_block(Block_pos p, uint16_t delay=0);
     void process_block_update();
@@ -335,8 +335,8 @@ public:
     inline void set_position(double x, double y, double z);
     void add_operation(std::string op);
     void add_block(int x, int y, int z, uint16_t id, bool auto_process = true, bool block_update = true,
-                   const Arg<std::map<std::string, std::string>> &NBT = Arg{false, emptyNBT},
-                   Arg<uint8_t> data_val = Arg{false, uint8_t(0)}
+                   const Arg<std::map<std::string, std::string>> &NBT = Arg<std::map<std::string, std::string>>{false, emptyNBT},
+                   Arg<uint8_t> data_val = Arg<uint8_t>{false, 0}
                    );
     void add_block_python(int x, int y, int z, uint16_t id);
     void remove_block(const int x, const int y, const int z, bool auto_process = true, bool block_update = true);
@@ -364,7 +364,7 @@ struct Block_type {
     uint16_t id;
     uint8_t light_attenuation;    // 光线通过此方块的衰减
     uint8_t light;    // 方块本身的亮度（光源方块）
-    std::vector<entity_box> entity_box;
+    std::vector<entity_box> block_entity_box;
     bool transparent;    // 是否透明
     std::array<uint16_t, 6> texture;
     bool (*update_func)(World*, Block_pos);    // 方块更新函数
@@ -421,7 +421,7 @@ bool water_update_func(World* self, Block_pos p) {
     }
     // 向下传播
     if (self->find_block(p + FACES[1])->id == 1 || (self->find_block(p + FACES[1])->id == 9 && self->find_block(p + FACES[1])->data > 0u && self->find_block(p + FACES[1])->data != 8u)) {
-        self->add_block(p.x, p.y - 1, p.z, 9, true, false, {false, emptyNBT}, Arg{true, uint8_t(8u)});
+        self->add_block(p.x, p.y - 1, p.z, 9, true, false, {false, emptyNBT}, Arg<uint8_t>{true, 8});
         flag = true;
     }
     // 向周围传播
@@ -430,7 +430,7 @@ bool water_update_func(World* self, Block_pos p) {
         for (int i = 2; i < 6; ++i) {
             if (self->find_block(p + FACES[i])->id == 1 || (self->find_block(p + FACES[i])->id == 9 && (self->find_block(p + FACES[i])->data == 8u ? 0u : self->find_block(p + FACES[i])->data) > to_data)) {
                 auto [dx, dy, dz] = FACES[i];
-                self->add_block(p.x + dx, p.y + dy, p.z + dz, 9, true, false, {false, emptyNBT}, Arg{true, uint8_t(to_data)});
+                self->add_block(p.x + dx, p.y + dy, p.z + dz, 9, true, false, {false, emptyNBT}, Arg<uint8_t>{true, to_data});
                 flag = true;
             }
         }
@@ -587,7 +587,7 @@ void World::process_sector_thread() {
             shown_sectors.erase(now);
         }
         // 生成区块的lod数据
-        constexpr int dis = 128;
+        const int dis = lod_distance;
         for (int dx = -dis; dx <= dis; ++dx) {
             for (int dy = -dis; dy <= dis; ++dy) {
                 Sector_pos ds{dx, dy};
@@ -602,30 +602,30 @@ void World::process_sector_thread() {
                     if (generated_lods.count(now) && generated_lods.at(now) != detail) {
                         int old_detail = generated_lods.at(now);
                         generated_lods.erase(now);
-                        lod_vbo_cnt.at({now.x >> (old_detail + 1) << (old_detail + 1), now.y >> (old_detail + 1) << (old_detail + 1)}) -= 1;
+                        lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) -= 1;
                         {
-                            GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({now.x >> (old_detail + 1) << (old_detail + 1), now.y >> (old_detail + 1) << (old_detail + 1)});
+                            GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
                             std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
                             for (uint64_t idx : lod_vbo_idx.at(now)) {
                                 sector_lod_vbo_data.erase(idx);
                             }
                         }
                         lod_vbo_idx.erase(now);
-                        if (lod_vbo_cnt.at({now.x >> (old_detail + 1) << (old_detail + 1), now.y >> (old_detail + 1) << (old_detail + 1)}) == 0) {
-                            lod_vbo_cnt.erase({now.x >> (old_detail + 1) << (old_detail + 1), now.y >> (old_detail + 1) << (old_detail + 1)});
+                        if (lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) == 0) {
+                            lod_vbo_cnt.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
                             // 这里不能立刻删，因为python中update_lod_data会有延迟，需要python执行完remove_lod_data再删除
                             /*{
                                 std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-                                //lod_vbo_data.erase({now.x >> (old_detail + 1) << (old_detail + 1), now.y >> (old_detail + 1) << (old_detail + 1)});
+                                //lod_vbo_data.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
                             }*/
-                            add_operation(std::format("remove_lod_data {} {}", now.x >> (old_detail + 1) << (old_detail + 1), now.y >> (old_detail + 1) << (old_detail + 1)));
+                            add_operation(std::format("remove_lod_data {} {}", now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)));
                         }
                     }
                     if (!generated_lods.count(now)) {
-                        lod_vbo_cnt[{now.x >> (detail + 1) << (detail + 1), now.y >> (detail + 1) << (detail + 1)}] += 1;
+                        lod_vbo_cnt[{now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)}] += 1;
                         generated_lods[now] = detail;
                         generate_lod_data(now.x, now.y, detail);
-                        add_operation(std::format("update_lod_data {} {}", now.x >> (detail + 1) << (detail + 1), now.y >> (detail + 1) << (detail + 1)));
+                        add_operation(std::format("update_lod_data {} {}", now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)));
                     }
                 }
             }
@@ -644,23 +644,23 @@ void World::process_sector_thread() {
         for (Sector_pos p : erased) {
             int detail = generated_lods.at(p);
             generated_lods.erase(p);
-            lod_vbo_cnt.at({p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)}) -= 1;
+            lod_vbo_cnt.at({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}) -= 1;
             {
-                GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)});
+                GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)});
                 std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
                 for (uint64_t idx : lod_vbo_idx.at(p)) {
                     sector_lod_vbo_data.erase(idx);
                 }
             }
             lod_vbo_idx.erase(p);
-            add_operation(std::format("update_lod_data {} {}", p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)));
-            if (lod_vbo_cnt.at({p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)}) == 0) {
-                lod_vbo_cnt.erase({p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)});
+            add_operation(std::format("update_lod_data {} {}", p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)));
+            if (lod_vbo_cnt.at({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}) == 0) {
+                lod_vbo_cnt.erase({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)});
                 /*{
                     std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-                    lod_vbo_data.erase({p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)});
+                    lod_vbo_data.erase({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)});
                 }*/
-                add_operation(std::format("remove_lod_data {} {}", p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)));
+                add_operation(std::format("remove_lod_data {} {}", p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)));
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1429,16 +1429,23 @@ void World::process_block_update() {
 }
 
 void World::generate_lod_data(int dx, int dy, int detail) {
-    int blocksize;    // 绘制的精度为2^detail个方块合并为一个
+    int blocksize;    // 绘制的精度为2^detail个方块合并为一个，但是y轴方向的精度还是1格
     blocksize = 1 << detail;
-    std::array<float, 18 * 18> noise_terrain, noise_altitude, noise_fluctuate;
+    std::array<float, 20 * 20> noise_terrain, noise_altitude, noise_fluctuate;
     std::array<int, 18 * 18> height1, height2;
     Sector_pos p{dx, dy};
     dx *= 16, dy *= 16;
     int noisesize = (16 >> detail) + 2;
-    noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed);
-    noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed + 1);
-    terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), noisesize, noisesize, 1.0f * blocksize, 1.0f * blocksize, seed);
+    if (detail == 0) {
+        noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed);
+        noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed + 1);
+        terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), noisesize, noisesize, blocksize, blocksize, seed);
+    } else {
+        // 这里生成细节层次更高的数据，在处理区块边缘时有用
+        noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize << 1, noisesize << 1, 0.05f * (blocksize >> 1), 0.05f * (blocksize >> 1), seed);
+        noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize << 1, noisesize << 1, 0.05f * (blocksize >> 1), 0.05f * (blocksize >> 1), seed + 1);
+        terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), noisesize << 1, noisesize << 1, (blocksize >> 1), (blocksize >> 1), seed);
+    }
     auto get_height1 = [](float x) -> float {    // desmos: f_{2}=\left\{f_{1}\le0.3:50f_{1},f_{1}\le0.5:100f_{1}-15,f_{1}\le0.7:120f_{1}-25,f_{1}\le0.9:200f_{1}-81,f_{1}\le1:300f_{1}-171\right\}
         if (x <= 0.3f)      return x * 50;
         else if (x <= 0.5f) return x * 100 - 15;
@@ -1455,10 +1462,17 @@ void World::generate_lod_data(int dx, int dy, int detail) {
             return 1.0f;
         }
     };
-    for (int z = 0; z < noisesize; ++z) {
-        for (int x = 0; x < noisesize; ++x) {
-            height1[z * noisesize + x] = std::min<int>(get_height1((noise_terrain[z * noisesize + x] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[z * noisesize + x] + 1.0f) * 0.5f) + noise_altitude[z * noisesize + x] * 20 + 64, 245);
-            height1[z * noisesize + x] = height1[z * noisesize + x] >> detail << detail;
+    if (detail == 0) {
+        for (int z = 0; z < noisesize; ++z) {
+            for (int x = 0; x < noisesize; ++x) {
+                height1[z * noisesize + x] = std::min<int>(get_height1((noise_terrain[z * noisesize + x] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[z * noisesize + x] + 1.0f) * 0.5f) + noise_altitude[z * noisesize + x] * 20 + 64 - (z == noisesize - 1 || z == 0 || x == noisesize - 1 || x == 0 ? 0.001f : 0.0f), 245);    // 需要减去0.001以防浮点误差
+            }
+        }
+    } else {
+        for (int z = 0; z < noisesize; ++z) {
+            for (int x = 0; x < noisesize; ++x) {
+                height1[z * noisesize + x] = std::min<int>(get_height1((noise_terrain[(z << 1) * (noisesize << 1) + (x << 1)] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[(z << 1) * (noisesize << 1) + (x << 1)] + 1.0f) * 0.5f) + noise_altitude[(z << 1) * (noisesize << 1) + (x << 1)] * 20 + 64 - (z == noisesize - 1 || z == 0 || x == noisesize - 1 || x == 0 ? 0.001f : 0.0f), 245);
+            }
         }
     }
     auto get_height2 = [&height1, detail, noisesize](int x, int z) {
@@ -1475,19 +1489,24 @@ void World::generate_lod_data(int dx, int dy, int detail) {
             height2[z * noisesize + x] = get_height2(x - 1, z - 1);
         }
     }
-    // 区块边缘要多画一圈侧面，不然不同细节层次衔接时会出现缝隙
-    for (int x = 0; x < noisesize; ++x) {
-        height1[0 * noisesize + x] -= blocksize;
-        height1[(noisesize - 1) * noisesize + x] -= blocksize;
-    }
-    for (int z = 1; z < noisesize - 1; ++z) {
-        height1[z * noisesize + 0] -= blocksize;
-        height1[z * noisesize + (noisesize - 1)] -= blocksize;
+    // 区块边缘要多画一圈更细节的侧面，不然不同细节层次衔接时会出现缝隙
+    if (detail) {
+        auto get_single_height1 = [noisesize, &get_height1, &terrain_fluctuate_calc, &noise_altitude, &noise_fluctuate, &noise_terrain](int x, int z) -> int {
+            return std::min<int>(get_height1((noise_terrain[z * (noisesize << 1) + x] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[z * (noisesize << 1) + x] + 1.0f) * 0.5f) + noise_altitude[z * (noisesize << 1) + x] * 20 + 64 - 0.001f, 245);
+        };
+        for (int x = 1; x < noisesize - 1; ++x) {
+            height1[0 * noisesize + x] = std::min({height1[0 * noisesize + x], get_single_height1(x << 1, 1), get_single_height1(x << 1 | 1, 1)});
+            height1[(noisesize - 1) * noisesize + x] = std::min({height1[(noisesize - 1) * noisesize + x], get_single_height1(x << 1, (noisesize << 1) - 2), get_single_height1(x << 1 | 1, (noisesize << 1) - 2)});
+        }
+        for (int z = 1; z < noisesize - 1; ++z) {
+            height1[z * noisesize + 0] = std::min({height1[z * noisesize + 0], get_single_height1(1, z << 1), get_single_height1(1, z << 1 | 1)});
+            height1[z * noisesize + (noisesize - 1)] = std::min({height1[z * noisesize + (noisesize - 1)], get_single_height1((noisesize << 1) - 2, z << 1), get_single_height1((noisesize << 1) - 2, z << 1 | 1)});
+        }
     }
     std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-    GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data[{p.x >> (detail + 1) << (detail + 1), p.y >> (detail + 1) << (detail + 1)}];
+    GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data[{p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}];
     std::vector<uint64_t> &sector_lod_vbo_idx = lod_vbo_idx[p];
-    sector_lod_vbo_idx.reserve(blocksize * blocksize + blocksize * 2);
+    sector_lod_vbo_idx.reserve(noisesize * noisesize);
     for (int x = 0; x < (16 >> detail); ++x) {
         for (int z = 0; z < (16 >> detail); ++z) {
             float nx = dx + (x << detail) + blocksize * 0.5f - 0.5f, nz = dy + (z << detail) + blocksize * 0.5f - 0.5f;
@@ -1514,43 +1533,43 @@ void World::generate_lod_data(int dx, int dy, int detail) {
                 }));
                 // 侧面
                 // x+
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 1) * noisesize + (x + 2)]; y -= blocksize) {
+                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 1) * noisesize + (x + 2)]; --y) {
                     tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
                     sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx + n, y - blocksize * 0.5f + 0.5f + n, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 1.0f,
-                        nx + n, y - blocksize * 0.5f + 0.5f - n, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 1.0f,
-                        nx + n, y - blocksize * 0.5f + 0.5f - n, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 1.0f,
-                        nx + n, y - blocksize * 0.5f + 0.5f + n, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 1.0f,
+                        nx + n, y + 0.5f, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 1.0f,
+                        nx + n, y - 0.5f, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 1.0f,
+                        nx + n, y - 0.5f, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 1.0f,
+                        nx + n, y + 0.5f, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 1.0f,
                     }));
                 }
                 // x-
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 1) * noisesize + x]; y -= blocksize) {
+                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 1) * noisesize + x]; --y) {
                     tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
                     sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx - n, y - blocksize * 0.5f + 0.5f + n, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 2.0f,
-                        nx - n, y - blocksize * 0.5f + 0.5f - n, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 2.0f,
-                        nx - n, y - blocksize * 0.5f + 0.5f - n, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 2.0f,
-                        nx - n, y - blocksize * 0.5f + 0.5f + n, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 2.0f,
+                        nx - n, y + 0.5f, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 2.0f,
+                        nx - n, y - 0.5f, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 2.0f,
+                        nx - n, y - 0.5f, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 2.0f,
+                        nx - n, y + 0.5f, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 2.0f,
                     }));
                 }
                 // z+
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 2) * noisesize + (x + 1)]; y -= blocksize) {
+                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 2) * noisesize + (x + 1)]; --y) {
                     tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
                     sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx + n, y - blocksize * 0.5f + 0.5f + n, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 5.0f,
-                        nx + n, y - blocksize * 0.5f + 0.5f - n, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 5.0f,
-                        nx - n, y - blocksize * 0.5f + 0.5f - n, nz + n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 5.0f,
-                        nx - n, y - blocksize * 0.5f + 0.5f + n, nz + n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 5.0f,
+                        nx + n, y + 0.5f, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 5.0f,
+                        nx + n, y - 0.5f, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 5.0f,
+                        nx - n, y - 0.5f, nz + n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 5.0f,
+                        nx - n, y + 0.5f, nz + n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 5.0f,
                     }));
                 }
                 // z-
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[z * noisesize + (x + 1)]; y -= blocksize) {
+                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[z * noisesize + (x + 1)]; --y) {
                     tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
                     sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx + n, y - blocksize * 0.5f + 0.5f + n, nz - n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 6.0f,
-                        nx + n, y - blocksize * 0.5f + 0.5f - n, nz - n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
-                        nx - n, y - blocksize * 0.5f + 0.5f - n, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
-                        nx - n, y - blocksize * 0.5f + 0.5f + n, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 6.0f,
+                        nx + n, y + 0.5f, nz - n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 6.0f,
+                        nx + n, y - 0.5f, nz - n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
+                        nx - n, y - 0.5f, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
+                        nx - n, y + 0.5f, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 6.0f,
                     }));
                 }
             }
@@ -1558,13 +1577,14 @@ void World::generate_lod_data(int dx, int dy, int detail) {
     }
 }
 
-World::World(int seed_arg, int simulate_distance_arg) {
+World::World(int seed_arg, int simulate_distance_arg, int lod_distance_arg) {
     running_threads = 0;
     exit_flag = false;
     noise = FastNoise::NewFromEncodedNodeTree("DQkR@BSEMJBw@AEhDBAMAAMhCDA==");
     terrain_noise_generater = FastNoise::NewFromEncodedNodeTree("EQ@APpDCQ0AB@CkH@ByEMU");
     seed = seed_arg;
     simulate_distance = simulate_distance_arg + 2;
+    lod_distance = lod_distance_arg;
     for (int x = -simulate_distance; x <= simulate_distance; ++x)
         for (int y = -simulate_distance; y <= simulate_distance; ++y)
             if (x * x + y * y <= simulate_distance * simulate_distance)
@@ -1678,7 +1698,7 @@ void World::add_block(int x, int y, int z, uint16_t id, bool auto_process, bool 
 
 void World::add_block_python(int x, int y, int z, uint16_t id) {
     Pos position_local = {position_x, position_y, position_z};
-    for (const entity_box &a : block_types[id].entity_box) {
+    for (const entity_box &a : block_types[id].block_entity_box) {
         for (const entity_box &b : entity_entity_boxes[0]) {
             if (AABB(a, b, {(double)x, (double)y, (double)z}, position_local)) {
                 return;
@@ -1781,7 +1801,7 @@ bool World::intersect(int entity, double x, double y, double z) const {
                     continue;
                 }
                 for (entity_box i : entity_entity_boxes[entity]) {
-                    for (entity_box j : block_types[find_block(nx, ny, nz)->id].entity_box) {
+                    for (entity_box j : block_types[find_block(nx, ny, nz)->id].block_entity_box) {
                         if (AABB(i, j, {x, y, z}, {(double)nx, (double)ny, (double)nz})) {
                             return true;
                         }
@@ -1873,7 +1893,7 @@ inline int World::get_max_height(int x, int z) const {
 PYBIND11_MODULE(MCworld, m) {
     using namespace pybind11::literals;  // 引入 _a 字面量，让代码更可读
     pybind11::class_<World>(m, "World")
-        .def(pybind11::init<int, int>(), pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def(pybind11::init<int, int, int>(), pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("start_process_sector_thread",                 &World::start_process_sector_thread, pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("remove_lod_data",                             &World::remove_lod_data)
         .def("give_operation",                              &World::give_operation)

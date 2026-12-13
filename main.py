@@ -57,6 +57,7 @@ gamerule = {
 settings = {
     "gui_size": 2,
     "simulate_distance": 8,
+    "lod_distance": 64,
 }
 
 def cube_vertices(x, y, z, n):
@@ -328,9 +329,9 @@ class Window(pyglet.window.Window):
             if sys.argv[i] == "--seed":
                 seed = int(sys.argv[i + 1])
         if seed == -1:
-            seed = random.randint(0, 2 ** 31 - 5)
+            seed = random.randint(-2 ** 31, 2 ** 31 - 1)
         print("seed:", seed)
-        self.world = World(seed, self.render_distance)
+        self.world = World(seed, self.render_distance, settings["lod_distance"])
         # 按键
         self.space = False
         self.last_space_press = -1
