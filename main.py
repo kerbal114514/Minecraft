@@ -91,6 +91,7 @@ images = (
     "oak_leaves.png",         # 7
     "glowstone.png",          # 8
     "water.png",              # 9
+    "oak_leaves_lod.png",     # 10
 )
 
 def create_texture_array(image_list, path="./Textures"):
@@ -116,24 +117,22 @@ def create_texture_array(image_list, path="./Textures"):
 
     return tex_id
 
-def replace_mipmap(tex_id, layer, level, img_name):
-    glBindTexture(GL_TEXTURE_2D_ARRAY, tex_id)
-    img_path = os.path.join("./Textures", img_name)
-    img = pyglet.image.load(img_path)
-    data = img.get_data("RGBA", img.width * 4)
-    glTexSubImage3D(
-        GL_TEXTURE_2D_ARRAY,
-        level,
-        0, 0, layer,
-        16 // (2 ** level), 16 // (2 ** level), 1,
-        GL_RGBA, GL_UNSIGNED_BYTE, data
-    )
+def replace_mipmap(tex_id, layer, img_name):
+    for level in range(1, 5):
+        glBindTexture(GL_TEXTURE_2D_ARRAY, tex_id)
+        img_path = os.path.join("./Textures", f"{img_name}_mipmap_{level}.png")
+        img = pyglet.image.load(img_path)
+        data = img.get_data("RGBA", img.width * 4)
+        glTexSubImage3D(
+            GL_TEXTURE_2D_ARRAY,
+            level,
+            0, 0, layer,
+            16 // (2 ** level), 16 // (2 ** level), 1,
+            GL_RGBA, GL_UNSIGNED_BYTE, data
+        )
 
 tex_array_id = create_texture_array(images)
-replace_mipmap(tex_array_id, 7, 1, "oak_leaves_mipmap_1.png")
-replace_mipmap(tex_array_id, 7, 2, "oak_leaves_mipmap_2.png")
-replace_mipmap(tex_array_id, 7, 3, "oak_leaves_mipmap_3.png")
-replace_mipmap(tex_array_id, 7, 4, "oak_leaves_mipmap_4.png")
+replace_mipmap(tex_array_id, 7, "oak_leaves")
 
 gui_texture_id = GLuint(0)
 glGenTextures(1, ctypes.byref(gui_texture_id))

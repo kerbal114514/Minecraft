@@ -232,18 +232,18 @@ inline float hash2D(int x, int z, int seed) {
     "biome.minecraft.highland",
 };*/
 // 参数范围 [-1, 1]
-//                         整体高度        地形起伏         植被（树）密度 雨量
-inline int get_biome(float altitude, float fluctuate, float tree_density, float rain) {
-    if (-1 <= altitude && altitude < 0 && -1 <= fluctuate && fluctuate < 0 && -1 <= tree_density && tree_density < 0) {
+//                         整体高度        地形起伏         植被（树）密度
+inline int get_biome(float altitude, float fluctuate, float tree_density) {
+    if (altitude < 0 && fluctuate < 0 && tree_density < 0) {
         return 0;  // plain
     }
-    if (-1 <= altitude && altitude < 1 && 0 <= fluctuate && fluctuate <= 1 && -1 <= tree_density && tree_density <= 1) {
+    if (0 <= fluctuate) {
         return 1;  // mountain
     }
-    if (-1 <= altitude && altitude < 0 && -1 <= fluctuate && fluctuate < 0 && 0 <= tree_density && tree_density <= 1) {
+    if (altitude < 0 && fluctuate < 0 && 0 <= tree_density) {
         return 2;  // forest
     }
-    if (0 <= altitude && altitude < 1 && -1 <= fluctuate && fluctuate < 0 && -1 <= tree_density && tree_density <= 1) {
+    if (0 <= altitude && fluctuate < 0) {
         return 3;  // highland
     }
     return -1;
@@ -715,17 +715,14 @@ void World::generate_sector(int dx, int dy) {
     Sector *sector = new Sector;
     Sector_pos p = {dx, dy};
     const std::bitset<16 * 256 * 16> &hole = holes[p];
-    //                                整体高度        地形起伏         植被（树）密度      雨量
-    // inline int32_t get_biome(float altitude, float fluctuate, float tree_density, float rain)
-    std::array<float, 16 * 16> noise_tree_density, noise_rain;
+    std::array<float, 16 * 16> noise_tree_density;
     std::array<float, 18 * 18> noise_terrain, noise_altitude, noise_fluctuate;
     std::array<int, 18 * 18> height1;
     dx *= 16, dy *= 16;
     noise->GenUniformGrid2D(noise_altitude.data(), (dx - 1) * 0.05f, (dy - 1) * 0.05f, 18, 18, 0.05f, 0.05f, seed);
     noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - 1) * 0.05f, (dy - 1) * 0.05f, 18, 18, 0.05f, 0.05f, seed + 1);
     terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), dx - 1, dy - 1, 18, 18, 1.0f, 1.0f, seed);    // 需要生成周边区块的数据以判断height2
-    noise->GenUniformGrid2D(noise_tree_density.data(), dx * 0.5f, dy * 0.5f, 16, 16, 0.5f, 0.5f, seed + 2);
-    noise->GenUniformGrid2D(noise_rain.data(), dx * 0.1f, dy * 0.1f, 16, 16, 0.1f, 0.1f, seed + 3);
+    noise->GenUniformGrid2D(noise_tree_density.data(), dx * 0.2f, dy * 0.2f, 16, 16, 0.2f, 0.2f, seed + 2);
     std::vector<Block_pos> &full_light_calc_blocks = full_light_calc_flag[p];
     // height1: 总体高度（石头+泥土），height2: 泥土和草方块的高度，石头高度为height1 - height2
     auto get_height1 = [](float x) -> float {    // desmos: f_{2}=\left\{f_{1}\le0.3:50f_{1},f_{1}\le0.5:100f_{1}-15,f_{1}\le0.7:120f_{1}-25,f_{1}\le0.9:200f_{1}-81,f_{1}\le1:300f_{1}-171\right\}
@@ -786,7 +783,7 @@ void World::generate_sector(int dx, int dy) {
             }
             std::fill(sector->blocks.begin() + get_block_index(x, h1 + 1, z), sector->blocks.begin() + get_block_index(x, 255, z) + 1, Block{1, (15 << 4) + 0, 0});
             sector->data[x * 16 + z] = h1;
-            sector->biome[x * 16 + z] = get_biome(noise_altitude[(z + 1) * 18 + (x + 1)], noise_fluctuate[(z + 1) * 18 + (x + 1)], noise_tree_density[z * 16 + x], noise_rain[z * 16 + x]);
+            sector->biome[x * 16 + z] = get_biome(noise_altitude[(z + 1) * 18 + (x + 1)], noise_fluctuate[(z + 1) * 18 + (x + 1)], noise_tree_density[z * 16 + x]);
         }
     }
     holes.erase(p);
@@ -851,12 +848,12 @@ bool World::has_tree(int x, int z, float tree_calc_value) {
     if (hash <= 1.0f - tree_calc_value) {
         return false;
     }
-    for (int dx = -3; dx <= 3; ++dx) {
-        for (int dz = -3; dz <= 3; ++dz) {
+    for (int dx = -2; dx <= 2; ++dx) {
+        for (int dz = -2; dz <= 2; ++dz) {
             if (dx == 0 && dz == 0) {
                 continue;
             }
-            if (dx * dx + dz * dz <= 9 && hash2D(x + dx, z + dz, seed) >= hash) {
+            if (dx * dx + dz * dz <= 4 && hash2D(x + dx, z + dz, seed) >= hash) {
                 return false;
             }
         }
@@ -1428,10 +1425,12 @@ void World::process_block_update() {
     block_updates = now;
 }
 
-void World::generate_lod_data(int dx, int dy, int detail) {
+void World::generate_lod_data(int dx, int dy, const int detail) {
     int blocksize;    // 绘制的精度为2^detail个方块合并为一个，但是y轴方向的精度还是1格
     blocksize = 1 << detail;
     std::array<float, 20 * 20> noise_terrain, noise_altitude, noise_fluctuate;
+    std::array<float, 16 * 16> noise_tree_density;
+    std::array<int, 16 * 16> biome;
     std::array<int, 18 * 18> height1, height2;
     Sector_pos p{dx, dy};
     dx *= 16, dy *= 16;
@@ -1445,6 +1444,20 @@ void World::generate_lod_data(int dx, int dy, int detail) {
         noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize << 1, noisesize << 1, 0.05f * (blocksize >> 1), 0.05f * (blocksize >> 1), seed);
         noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize << 1, noisesize << 1, 0.05f * (blocksize >> 1), 0.05f * (blocksize >> 1), seed + 1);
         terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), noisesize << 1, noisesize << 1, (blocksize >> 1), (blocksize >> 1), seed);
+    }
+    noise->GenUniformGrid2D(noise_tree_density.data(), dx * 0.2f, dy * 0.2f, noisesize - 2, noisesize - 2, 0.2f * blocksize, 0.2f * blocksize, seed + 2);
+    if (detail == 0) {
+        for (int z = 1; z < noisesize - 1; ++z) {
+            for (int x = 1; x < noisesize - 1; ++x) {
+                biome[(z - 1) * (noisesize - 2) + (x - 1)] = get_biome(noise_altitude[z * noisesize + x], noise_fluctuate[z * noisesize + x], noise_tree_density[(z - 1) * (noisesize - 2) + (x - 1)]);
+            }
+        }
+    } else {
+        for (int z = 1; z < noisesize - 1; ++z) {
+            for (int x = 1; x < noisesize - 1; ++x) {
+                biome[(z - 1) * (noisesize - 2) + (x - 1)] = get_biome(noise_altitude[(z << 1) * (noisesize << 1) + (x << 1)], noise_fluctuate[(z << 1) * (noisesize << 1) + (x << 1)], noise_tree_density[(z - 1) * (noisesize - 2) + (x - 1)]);
+            }
+        }
     }
     auto get_height1 = [](float x) -> float {    // desmos: f_{2}=\left\{f_{1}\le0.3:50f_{1},f_{1}\le0.5:100f_{1}-15,f_{1}\le0.7:120f_{1}-25,f_{1}\le0.9:200f_{1}-81,f_{1}\le1:300f_{1}-171\right\}
         if (x <= 0.3f)      return x * 50;
@@ -1570,6 +1583,251 @@ void World::generate_lod_data(int dx, int dy, int detail) {
                         nx + n, y - 0.5f, nz - n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
                         nx - n, y - 0.5f, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
                         nx - n, y + 0.5f, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 6.0f,
+                    }));
+                }
+            }
+        }
+    }
+    // 生成树木
+    float tree_density;
+    for (int x = 0; x < 16; ++x) {
+        for (int z = 0; z < 16; ++z) {
+            switch (biome[(z >> detail) * (noisesize - 2) + (x >> detail)]) {
+                case 0:  // plain
+                    tree_density = 0.0015f;
+                    break;
+                case 1:  // mountain
+                    tree_density = 0.005f;
+                    break;
+                case 2:  // forest
+                    tree_density = 0.03f;
+                    break;
+                case 3:  // highland
+                    tree_density = 0.0005f;
+                    break;
+                default:
+                    tree_density = 0.0f;
+            }
+            if (has_tree(dx + x, dy + z, tree_density) && height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)] >= 64 && height2[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)]) {
+                int y = height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)];
+                if (detail == 0) {
+                    // 正常画树，一棵树15个面
+                    // x+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                    }));
+                    // x-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                    }));
+                    // z+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                    }));
+                    // z-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                    }));
+                    // 下面两层树叶
+                    // y-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                    }));
+                    // y+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                    }));
+                    // x+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                    }));
+                    // x-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                    }));
+                    // z+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                    }));
+                    // z-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                    }));
+                    // 上面两层树叶
+                    // y+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                    }));
+                    // x+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                    }));
+                    // x-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                    }));
+                    // z+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                    }));
+                    // z-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                    }));
+                } else if (detail == 1) {
+                    // 没有上下树叶之分，一棵树10个面
+                    // x+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                    }));
+                    // x-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                    }));
+                    // z+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                    }));
+                    // z-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                    }));
+                    // 树叶
+                    // y-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                    }));
+                    // y+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                    }));
+                    // x+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                    }));
+                    // x-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                    }));
+                    // z+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                    }));
+                    // z-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                    }));
+                } else {
+                    // 只画树叶，一棵树5个面
+                    // y+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                    }));
+                    // x+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                    }));
+                    // x-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        dx + x - 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                    }));
+                    // z+
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 0.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                    }));
+                    // z-
+                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                        dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
                     }));
                 }
             }
