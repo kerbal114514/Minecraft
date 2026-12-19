@@ -57,7 +57,7 @@ gamerule = {
 settings = {
     "gui_size": 2,
     "simulate_distance": 8,
-    "lod_distance": 64,
+    "lod_distance": 2,
 }
 
 def cube_vertices(x, y, z, n):

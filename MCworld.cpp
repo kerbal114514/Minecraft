@@ -101,23 +101,6 @@ constexpr Sector_pos SECTOR_FACES[8] = {
     {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1},
 };
 
-// 法线：1 : ( 1,  0,  0)
-//       2 : (-1,  0,  0)
-//       3 : ( 0,  1,  0)
-//       4 : ( 0, -1,  0)
-//       5 : ( 0,  0,  1)
-//       6 : ( 0,  0, -1)
-//       0 : 不渲染
-inline void cube_vertices(float x, float y, float z, float n, std::array<std::array<float, 13>, 6> &res) {
-    // 最后一个是法线
-    res[0] = {x - n, y + n, z - n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, 3.0f};  // top
-    res[1] = {x - n, y - n, z - n, x + n, y - n, z - n, x + n, y - n, z + n, x - n, y - n, z + n, 4.0f};  // bottom
-    res[2] = {x - n, y - n, z - n, x - n, y - n, z + n, x - n, y + n, z + n, x - n, y + n, z - n, 2.0f};  // left
-    res[3] = {x + n, y - n, z + n, x + n, y - n, z - n, x + n, y + n, z - n, x + n, y + n, z + n, 1.0f};  // right
-    res[4] = {x - n, y - n, z + n, x + n, y - n, z + n, x + n, y + n, z + n, x - n, y + n, z + n, 5.0f};  // front
-    res[5] = {x + n, y - n, z - n, x - n, y - n, z - n, x - n, y + n, z - n, x + n, y + n, z - n, 6.0f};  // back
-}
-
 struct Block {
     uint16_t id;
     uint8_t light;  // 高4位储存天空光照，低4位储存方块光照
@@ -587,81 +570,56 @@ void World::process_sector_thread() {
             shown_sectors.erase(now);
         }
         // 生成区块的lod数据
-        const int dis = lod_distance;
-        for (int dx = -dis; dx <= dis; ++dx) {
-            for (int dy = -dis; dy <= dis; ++dy) {
-                Sector_pos ds{dx, dy};
-                now = player_sector + ds;
-                if (dx * dx + dy * dy <= dis * dis && (dx * dx + dy * dy >= simulate_distance * simulate_distance || !shown_sectors.count(now))) {
-                    int nowdis = std::sqrt(dx * dx + dy * dy), detail;
-                    if (nowdis <= 16)       detail = 0;
-                    else if (nowdis <= 32)  detail = 1;
-                    else if (nowdis <= 64)  detail = 2;
-                    else if (nowdis <= 128) detail = 3;
-                    else                    detail = 4;
-                    if (generated_lods.count(now) && generated_lods.at(now) != detail) {
-                        int old_detail = generated_lods.at(now);
-                        generated_lods.erase(now);
-                        lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) -= 1;
-                        {
-                            GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
-                            std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-                            for (uint64_t idx : lod_vbo_idx.at(now)) {
-                                sector_lod_vbo_data.erase(idx);
-                            }
-                        }
-                        lod_vbo_idx.erase(now);
-                        if (lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) == 0) {
-                            lod_vbo_cnt.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
-                            // 这里不能立刻删，因为python中update_lod_data会有延迟，需要python执行完remove_lod_data再删除
-                            /*{
-                                std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-                                //lod_vbo_data.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
-                            }*/
-                            add_operation(std::format("remove_lod_data {} {}", now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)));
-                        }
-                    }
-                    if (!generated_lods.count(now)) {
-                        lod_vbo_cnt[{now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)}] += 1;
-                        generated_lods[now] = detail;
-                        generate_lod_data(now.x, now.y, detail);
-                        add_operation(std::format("update_lod_data {} {}", now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)));
+        boost::unordered_flat_map<Sector_pos, int, Sector_pos_hash> need_generate;    // 值为细节层级
+        for (int detail = 0; detail < lod_distance; ++detail) {
+            for (int dx = -16; dx < 16; ++dx) {
+                for (int dy = -16; dy < 16; ++dy) {
+                    now = Sector_pos{(player_sector.x >> (detail + 1) << (detail + 1)) + (dx << detail), (player_sector.y >> (detail + 1) << (detail + 1)) + (dy << detail)};
+                    if (!shown_sectors.count(now) && !need_generate.count(now)) {
+                        need_generate[now] = detail;
                     }
                 }
+            }
+        }
+        std::vector<Sector_pos> erase_lods;
+        for (auto [now, detail] : generated_lods) {
+            if (!need_generate.count(now) || need_generate.at(now) != detail) {
+                int old_detail = generated_lods.at(now);
+                erase_lods.push_back(now);
+                lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) -= 1;
+                {
+                    GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
+                    std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
+                    for (uint64_t idx : lod_vbo_idx.at(now)) {
+                        sector_lod_vbo_data.erase(idx);
+                    }
+                }
+                lod_vbo_idx.erase(now);
+                add_operation(std::format("update_lod_data {} {}", now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)));
+                if (lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) == 0) {
+                    lod_vbo_cnt.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
+                    // 这里不能立刻删，因为python中update_lod_data会有延迟，需要python执行完remove_lod_data再删除
+                    /*{
+                        std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
+                        //lod_vbo_data.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
+                    }*/
+                    add_operation(std::format("remove_lod_data {} {}", now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)));
+                }
+            }
+        }
+        for (Sector_pos sector : erase_lods) {
+            generated_lods.erase(sector);
+        }
+        for (auto [now, detail] : need_generate) {
+            if (!generated_lods.count(now)) {
+                lod_vbo_cnt[{now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)}] += 1;
+                generated_lods[now] = detail;
+                generate_lod_data(now.x, now.y, detail);
+                add_operation(std::format("update_lod_data {} {}", now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)));
             }
         }
         for (Sector_pos now : tohide) {
             add_operation(std::format("hide_sector {} {}", now.x, now.y));    // 这个一定要在update_lod_data后再做，防止出现缝隙（不然先删除真实区块再生成lod会短暂空白）
-        }
-        // 删除区块的lod数据
-        // 这里只删除外围（即超出lod渲染范围）的lod数据，因真实区块生成而不需要的lod数据在show_sector阶段处理
-        for (auto [p, _] : generated_lods) {
-            int dx = p.x - player_sector.x, dy = p.y - player_sector.y;
-            if (dx * dx + dy * dy > dis * dis) {
-                erased.push_back(p);
-            }
-        }
-        for (Sector_pos p : erased) {
-            int detail = generated_lods.at(p);
-            generated_lods.erase(p);
-            lod_vbo_cnt.at({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}) -= 1;
-            {
-                GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)});
-                std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-                for (uint64_t idx : lod_vbo_idx.at(p)) {
-                    sector_lod_vbo_data.erase(idx);
-                }
-            }
-            lod_vbo_idx.erase(p);
-            add_operation(std::format("update_lod_data {} {}", p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)));
-            if (lod_vbo_cnt.at({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}) == 0) {
-                lod_vbo_cnt.erase({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)});
-                /*{
-                    std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-                    lod_vbo_data.erase({p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)});
-                }*/
-                add_operation(std::format("remove_lod_data {} {}", p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)));
-            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -1428,13 +1386,13 @@ void World::process_block_update() {
 void World::generate_lod_data(int dx, int dy, const int detail) {
     int blocksize;    // 绘制的精度为2^detail个方块合并为一个，但是y轴方向的精度还是1格
     blocksize = 1 << detail;
-    std::array<float, 20 * 20> noise_terrain, noise_altitude, noise_fluctuate;
-    std::array<float, 16 * 16> noise_tree_density;
-    std::array<int, 16 * 16> biome;
-    std::array<int, 18 * 18> height1, height2;
+    std::array<float, 40 * 40> noise_terrain, noise_altitude, noise_fluctuate;
+    std::array<float, 32 * 32> noise_tree_density;
+    std::array<int, 32 * 32> biome;
+    std::array<int, 36 * 36> height1, height2;
     Sector_pos p{dx, dy};
     dx *= 16, dy *= 16;
-    int noisesize = (16 >> detail) + 2;
+    int noisesize = 18;
     if (detail == 0) {
         noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed);
         noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed + 1);
@@ -1520,8 +1478,8 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
     GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data[{p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}];
     std::vector<uint64_t> &sector_lod_vbo_idx = lod_vbo_idx[p];
     sector_lod_vbo_idx.reserve(noisesize * noisesize);
-    for (int x = 0; x < (16 >> detail); ++x) {
-        for (int z = 0; z < (16 >> detail); ++z) {
+    for (int x = 0; x < noisesize - 2; ++x) {
+        for (int z = 0; z < noisesize - 2; ++z) {
             float nx = dx + (x << detail) + blocksize * 0.5f - 0.5f, nz = dy + (z << detail) + blocksize * 0.5f - 0.5f;
             float n = blocksize * 0.5f;
             if (height1[(z + 1) * noisesize + (x + 1)] < 64) {
@@ -1588,247 +1546,249 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
             }
         }
     }
-    // 生成树木
-    float tree_density;
-    for (int x = 0; x < 16; ++x) {
-        for (int z = 0; z < 16; ++z) {
-            switch (biome[(z >> detail) * (noisesize - 2) + (x >> detail)]) {
-                case 0:  // plain
-                    tree_density = 0.0015f;
-                    break;
-                case 1:  // mountain
-                    tree_density = 0.005f;
-                    break;
-                case 2:  // forest
-                    tree_density = 0.03f;
-                    break;
-                case 3:  // highland
-                    tree_density = 0.0005f;
-                    break;
-                default:
-                    tree_density = 0.0f;
-            }
-            if (has_tree(dx + x, dy + z, tree_density) && height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)] >= 64 && height2[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)]) {
-                int y = height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)];
-                if (detail == 0) {
-                    // 正常画树，一棵树15个面
-                    // x+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                    }));
-                    // x-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                    }));
-                    // z+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                    }));
-                    // z-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                    }));
-                    // 下面两层树叶
-                    // y-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                    }));
-                    // y+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                    }));
-                    // x+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                    }));
-                    // x-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                    }));
-                    // z+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                    }));
-                    // z-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                    }));
-                    // 上面两层树叶
-                    // y+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                    }));
-                    // x+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                    }));
-                    // x-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                    }));
-                    // z+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                    }));
-                    // z-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                    }));
-                } else if (detail == 1) {
-                    // 没有上下树叶之分，一棵树10个面
-                    // x+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                    }));
-                    // x-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                    }));
-                    // z+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                    }));
-                    // z-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                    }));
-                    // 树叶
-                    // y-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                    }));
-                    // y+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                    }));
-                    // x+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                    }));
-                    // x-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                    }));
-                    // z+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                    }));
-                    // z-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                    }));
-                } else {
-                    // 只画树叶，一棵树5个面
-                    // y+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                    }));
-                    // x+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                        dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                    }));
-                    // x-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                        dx + x - 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                    }));
-                    // z+
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 0.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                        dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                    }));
-                    // z-
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                        dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                    }));
+    if (detail <= 3) {
+        // 生成树木
+        float tree_density;
+        for (int x = 0; x < 16 << detail; ++x) {
+            for (int z = 0; z < 16 << detail; ++z) {
+                switch (biome[(z >> detail) * (noisesize - 2) + (x >> detail)]) {
+                    case 0:  // plain
+                        tree_density = 0.0015f;
+                        break;
+                    case 1:  // mountain
+                        tree_density = 0.005f;
+                        break;
+                    case 2:  // forest
+                        tree_density = 0.03f;
+                        break;
+                    case 3:  // highland
+                        tree_density = 0.0005f;
+                        break;
+                    default:
+                        tree_density = 0.0f;
+                }
+                if (has_tree(dx + x, dy + z, tree_density) && height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)] >= 64 && height2[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)]) {
+                    int y = height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)];
+                    if (detail == 0) {
+                        // 正常画树，一棵树15个面
+                        // x+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        }));
+                        // x-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        }));
+                        // z+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        }));
+                        // z-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        }));
+                        // 下面两层树叶
+                        // y-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        }));
+                        // y+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        }));
+                        // x+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        }));
+                        // x-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        }));
+                        // z+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        }));
+                        // z-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        }));
+                        // 上面两层树叶
+                        // y+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        }));
+                        // x+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        }));
+                        // x-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        }));
+                        // z+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        }));
+                        // z-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        }));
+                    } else if (detail == 1) {
+                        // 没有上下树叶之分，一棵树10个面
+                        // x+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                        }));
+                        // x-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                        }));
+                        // z+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                        }));
+                        // z-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                        }));
+                        // 树叶
+                        // y-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                        }));
+                        // y+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        }));
+                        // x+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        }));
+                        // x-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        }));
+                        // z+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        }));
+                        // z-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        }));
+                    } else {
+                        // 只画树叶，一棵树5个面
+                        // y+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                        }));
+                        // x+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                        }));
+                        // x-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                        }));
+                        // z+
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 0.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                        }));
+                        // z-
+                        sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                            dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                        }));
+                    }
                 }
             }
         }
