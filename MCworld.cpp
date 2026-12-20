@@ -23,6 +23,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include <ctime>
 
 struct Sector_pos {
     int x, y;
@@ -179,7 +180,7 @@ const std::vector<entity_box> entity_entity_boxes[] = {{entity_box{-0.3, 0.3, -0
 
 
 constexpr Block_pos normals[7] = {{0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
-constexpr float uvs[] = {0.0f, 0.0f, -1.0f, 1.0f, 0.0f, -1.0f, 1.0f, 1.0f, -1.0f, 0.0f, 1.0f, -1.0f};  // -1.0用于和顶点三个数据对齐
+constexpr float uvs[] = {0.0f, 0.0f, -1.0f, 0.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 0.0f, -1.0f};  // -1.0用于和顶点三个数据对齐
 
 inline bool AABB(const entity_box &a, const entity_box &b, Pos da, Pos db) {
     /* 如果没有碰撞返回False */
@@ -212,24 +213,19 @@ inline float hash2D(int x, int z, int seed) {
     "biome.minecraft.plain",
     "biome.minecraft.mountain",
     "biome.minecraft.forest",
-    "biome.minecraft.highland",
 };*/
 // 参数范围 [-1, 1]
 //                         整体高度        地形起伏         植被（树）密度
 inline int get_biome(float altitude, float fluctuate, float tree_density) {
-    if (altitude < 0 && fluctuate < 0 && tree_density < 0) {
-        return 0;  // plain
+    if (fluctuate < 0.0f) {
+        if (tree_density < 0.3f) {
+            return 0;    // plain
+        } else {
+            return 2;    // forest
+        }
+    } else {
+        return 1;    // mountain
     }
-    if (0 <= fluctuate) {
-        return 1;  // mountain
-    }
-    if (altitude < 0 && fluctuate < 0 && 0 <= tree_density) {
-        return 2;  // forest
-    }
-    if (0 <= altitude && fluctuate < 0) {
-        return 3;  // highland
-    }
-    return -1;
 }
 
 inline std::tuple<float, float, float> normalize(float x, float y, float z) {
@@ -508,6 +504,7 @@ Block *World::find_block(int x, int y, int z) const {
 inline Block *World::find_block(Block_pos p) const {
     return find_block(p.x, p.y, p.z);
 }
+double noise_time = 0.0, terrain_time = 0.0, tree_time = 0.0;
 
 void World::process_sector_thread() {
     Sector_pos player_sector, now;
@@ -582,28 +579,27 @@ void World::process_sector_thread() {
             }
         }
         std::vector<Sector_pos> erase_lods;
+        boost::unordered_flat_set<Sector_pos, Sector_pos_hash> need_update_remove, need_update_add, need_remove;
         for (auto [now, detail] : generated_lods) {
             if (!need_generate.count(now) || need_generate.at(now) != detail) {
                 int old_detail = generated_lods.at(now);
                 erase_lods.push_back(now);
-                lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) -= 1;
+                Sector_pos vbo_pos{now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)};
+                lod_vbo_cnt.at(vbo_pos) -= 1;
                 {
-                    GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
+                    GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at(vbo_pos);
                     std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
                     for (uint64_t idx : lod_vbo_idx.at(now)) {
                         sector_lod_vbo_data.erase(idx);
                     }
                 }
                 lod_vbo_idx.erase(now);
-                add_operation(std::format("update_lod_data {} {}", now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)));
-                if (lod_vbo_cnt.at({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)}) == 0) {
-                    lod_vbo_cnt.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
-                    // 这里不能立刻删，因为python中update_lod_data会有延迟，需要python执行完remove_lod_data再删除
-                    /*{
-                        std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
-                        //lod_vbo_data.erase({now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)});
-                    }*/
-                    add_operation(std::format("remove_lod_data {} {}", now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)));
+                need_update_remove.insert(vbo_pos);
+                if (lod_vbo_cnt.at(vbo_pos) == 0) {
+                    lod_vbo_cnt.erase(vbo_pos);
+                    // 这里不能立刻删，因为python中update_lod_data会有延迟，需要python执行完remove_lod_data再删除。
+                    // python执行完remove_lod_data后会调用World::remove_lod_data，删除lod_vbo_data
+                    need_remove.insert(vbo_pos);
                 }
             }
         }
@@ -612,17 +608,28 @@ void World::process_sector_thread() {
         }
         for (auto [now, detail] : need_generate) {
             if (!generated_lods.count(now)) {
-                lod_vbo_cnt[{now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)}] += 1;
+                Sector_pos vbo_pos{now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)};
+                lod_vbo_cnt[vbo_pos] += 1;
                 generated_lods[now] = detail;
                 generate_lod_data(now.x, now.y, detail);
-                add_operation(std::format("update_lod_data {} {}", now.x >> (detail + 2) << (detail + 2), now.y >> (detail + 2) << (detail + 2)));
+                need_update_add.insert(vbo_pos);
             }
+        }
+        for (auto [x, y] : need_update_add) {
+            add_operation(std::format("update_lod_data {} {}", x, y));
+        }
+        for (auto [x, y] : need_update_remove) {
+            add_operation(std::format("update_lod_data {} {}", x, y));
+        }
+        for (auto [x, y] : need_remove) {
+            add_operation(std::format("remove_lod_data {} {}", x, y));
         }
         for (Sector_pos now : tohide) {
             add_operation(std::format("hide_sector {} {}", now.x, now.y));    // 这个一定要在update_lod_data后再做，防止出现缝隙（不然先删除真实区块再生成lod会短暂空白）
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+    printf("noise: %lf terrain: %lf tree: %lf\n", noise_time, terrain_time, tree_time);
     --running_threads;
 }
 
@@ -827,16 +834,13 @@ void World::generate_tree(int sx, int sy) {
             y = sector->data[x * 16 + z];
             switch (sector->biome[x * 16 + z]) {
                 case 0:  // plain
-                    tree_density = 0.0015f;
+                    tree_density = 0.0005f;
                     break;
                 case 1:  // mountain
                     tree_density = 0.005f;
                     break;
                 case 2:  // forest
                     tree_density = 0.03f;
-                    break;
-                case 3:  // highland
-                    tree_density = 0.0005f;
                     break;
                 default:
                     tree_density = 0.0f;
@@ -898,7 +902,7 @@ template<typename F> uint64_t exposed_solid_block(const F &find_block, int x, in
         dx = FACES[i].x, dy = FACES[i].y, dz = FACES[i].z;
         neighbor = find_block(p + FACES[i]);
         // 同样的透明方块之间的面一个隐藏，一个显示
-        if (y + dy < 0 || y + dy >= 256) {
+        if (y + dy >= 256) {
             res |= (1ull << i);
         } else if (block_types[cur->id].transparent && (!block_types[neighbor->id].transparent)) {
             res |= (1ull << i);
@@ -1255,13 +1259,14 @@ template<typename F> void get_vertex_data_normal_block(const F& find_block, Bloc
     std::array<float, 13> vertices;
     auto [x, y, z] = p;
     constexpr float n = 0.5;
+    // 纹理(0, 0)是左下角
     switch (face_index) {
-        case 0: vertices = {x - n, y + n, z - n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, 3.0f}; break;    // top
-        case 1: vertices = {x - n, y - n, z - n, x + n, y - n, z - n, x + n, y - n, z + n, x - n, y - n, z + n, 4.0f}; break;    // bottom
-        case 2: vertices = {x - n, y - n, z - n, x - n, y - n, z + n, x - n, y + n, z + n, x - n, y + n, z - n, 2.0f}; break;    // left
-        case 3: vertices = {x + n, y - n, z + n, x + n, y - n, z - n, x + n, y + n, z - n, x + n, y + n, z + n, 1.0f}; break;    // right
-        case 4: vertices = {x - n, y - n, z + n, x + n, y - n, z + n, x + n, y + n, z + n, x - n, y + n, z + n, 5.0f}; break;    // front
-        case 5: vertices = {x + n, y - n, z - n, x - n, y - n, z - n, x - n, y + n, z - n, x + n, y + n, z - n, 6.0f}; break;    // back
+        case 0: vertices = {x - n, y + n, z - n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, 3.0f}; break;    // y+
+        case 1: vertices = {x - n, y - n, z - n, x + n, y - n, z - n, x + n, y - n, z + n, x - n, y - n, z + n, 4.0f}; break;    // y-
+        case 2: vertices = {x - n, y - n, z - n, x - n, y + n, z - n, x - n, y + n, z + n, x - n, y - n, z + n, 2.0f}; break;    // x-
+        case 3: vertices = {x + n, y - n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, x + n, y - n, z - n, 1.0f}; break;    // x+
+        case 4: vertices = {x - n, y - n, z + n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y - n, z + n, 5.0f}; break;    // z+
+        case 5: vertices = {x + n, y - n, z - n, x + n, y + n, z - n, x - n, y + n, z - n, x - n, y - n, z - n, 6.0f}; break;    // z-
     }
     uint8_t light;
     for (uint32_t i = 0, j = 0, brightness; i != 4 * 7; i += 7, j += 3) {
@@ -1386,35 +1391,22 @@ void World::process_block_update() {
 void World::generate_lod_data(int dx, int dy, const int detail) {
     int blocksize;    // 绘制的精度为2^detail个方块合并为一个，但是y轴方向的精度还是1格
     blocksize = 1 << detail;
-    std::array<float, 40 * 40> noise_terrain, noise_altitude, noise_fluctuate;
-    std::array<float, 32 * 32> noise_tree_density;
-    std::array<int, 32 * 32> biome;
-    std::array<int, 36 * 36> height1, height2;
+    std::array<float, 18 * 18> noise_terrain, noise_altitude, noise_fluctuate;
+    std::array<float, 16 * 16> noise_tree_density;
+    std::array<int, 16 * 16> biome;
+    std::array<int, 18 * 18> height1, height2;
     Sector_pos p{dx, dy};
     dx *= 16, dy *= 16;
-    int noisesize = 18;
-    if (detail == 0) {
-        noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed);
-        noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize, noisesize, 0.05f * blocksize, 0.05f * blocksize, seed + 1);
-        terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), noisesize, noisesize, blocksize, blocksize, seed);
-    } else {
-        // 这里生成细节层次更高的数据，在处理区块边缘时有用
-        noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize << 1, noisesize << 1, 0.05f * (blocksize >> 1), 0.05f * (blocksize >> 1), seed);
-        noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, noisesize << 1, noisesize << 1, 0.05f * (blocksize >> 1), 0.05f * (blocksize >> 1), seed + 1);
-        terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), noisesize << 1, noisesize << 1, (blocksize >> 1), (blocksize >> 1), seed);
-    }
-    noise->GenUniformGrid2D(noise_tree_density.data(), dx * 0.2f, dy * 0.2f, noisesize - 2, noisesize - 2, 0.2f * blocksize, 0.2f * blocksize, seed + 2);
-    if (detail == 0) {
-        for (int z = 1; z < noisesize - 1; ++z) {
-            for (int x = 1; x < noisesize - 1; ++x) {
-                biome[(z - 1) * (noisesize - 2) + (x - 1)] = get_biome(noise_altitude[z * noisesize + x], noise_fluctuate[z * noisesize + x], noise_tree_density[(z - 1) * (noisesize - 2) + (x - 1)]);
-            }
-        }
-    } else {
-        for (int z = 1; z < noisesize - 1; ++z) {
-            for (int x = 1; x < noisesize - 1; ++x) {
-                biome[(z - 1) * (noisesize - 2) + (x - 1)] = get_biome(noise_altitude[(z << 1) * (noisesize << 1) + (x << 1)], noise_fluctuate[(z << 1) * (noisesize << 1) + (x << 1)], noise_tree_density[(z - 1) * (noisesize - 2) + (x - 1)]);
-            }
+    clock_t start_noise = std::clock();
+    noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, 18, 18, 0.05f * blocksize, 0.05f * blocksize, seed);
+    noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, 18, 18, 0.05f * blocksize, 0.05f * blocksize, seed + 1);
+    terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), 18, 18, blocksize, blocksize, seed);
+    noise->GenUniformGrid2D(noise_tree_density.data(), dx * 0.2f, dy * 0.2f, 16, 16, 0.2f * blocksize, 0.2f * blocksize, seed + 2);
+    clock_t end_noise = std::clock();
+    noise_time += (double)(end_noise - start_noise) / CLOCKS_PER_SEC;
+    for (int z = 1; z < 17; ++z) {
+        for (int x = 1; x < 17; ++x) {
+            biome[(z - 1) * 16 + (x - 1)] = get_biome(noise_altitude[z * 18 + x], noise_fluctuate[z * 18 + x], noise_tree_density[(z - 1) * 16 + (x - 1)]);
         }
     }
     auto get_height1 = [](float x) -> float {    // desmos: f_{2}=\left\{f_{1}\le0.3:50f_{1},f_{1}\le0.5:100f_{1}-15,f_{1}\le0.7:120f_{1}-25,f_{1}\le0.9:200f_{1}-81,f_{1}\le1:300f_{1}-171\right\}
@@ -1433,127 +1425,198 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
             return 1.0f;
         }
     };
-    if (detail == 0) {
-        for (int z = 0; z < noisesize; ++z) {
-            for (int x = 0; x < noisesize; ++x) {
-                height1[z * noisesize + x] = std::min<int>(get_height1((noise_terrain[z * noisesize + x] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[z * noisesize + x] + 1.0f) * 0.5f) + noise_altitude[z * noisesize + x] * 20 + 64 - (z == noisesize - 1 || z == 0 || x == noisesize - 1 || x == 0 ? 0.001f : 0.0f), 245);    // 需要减去0.001以防浮点误差
-            }
-        }
-    } else {
-        for (int z = 0; z < noisesize; ++z) {
-            for (int x = 0; x < noisesize; ++x) {
-                height1[z * noisesize + x] = std::min<int>(get_height1((noise_terrain[(z << 1) * (noisesize << 1) + (x << 1)] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[(z << 1) * (noisesize << 1) + (x << 1)] + 1.0f) * 0.5f) + noise_altitude[(z << 1) * (noisesize << 1) + (x << 1)] * 20 + 64 - (z == noisesize - 1 || z == 0 || x == noisesize - 1 || x == 0 ? 0.001f : 0.0f), 245);
-            }
+    for (int z = 0; z < 18; ++z) {
+        for (int x = 0; x < 18; ++x) {
+            height1[z * 18 + x] = std::min<int>(get_height1((noise_terrain[z * 18 + x] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[z * 18 + x] + 1.0f) * 0.5f) + noise_altitude[z * 18 + x] * 20 + 64, 245);
         }
     }
-    auto get_height2 = [&height1, detail, noisesize](int x, int z) {
-        x += 1, z += 1;
+    auto get_height2 = [&height1, detail](int x, int z) {
         int craggedness = 0;    // 陡峭程度
         for (int i = 2; i < 6; ++i) {
             auto [dx, _, dz] = FACES[i];
-            craggedness += abs(height1[(z + dz) * noisesize + (x + dx)] - height1[z * noisesize + x]);
+            craggedness += abs(height1[(z + dz) * 18 + (x + dx)] - height1[z * 18 + x]);
         }
         return std::max<int>(6 - (craggedness >> detail), 0);
     };
-    for (int z = 1; z < noisesize - 1; ++z) {
-        for (int x = 1; x < noisesize - 1; ++x) {
-            height2[z * noisesize + x] = get_height2(x - 1, z - 1);
+    for (int z = 1; z < 17; ++z) {
+        for (int x = 1; x < 17; ++x) {
+            height2[z * 18 + x] = get_height2(x, z);
         }
     }
-    // 区块边缘要多画一圈更细节的侧面，不然不同细节层次衔接时会出现缝隙
-    if (detail) {
-        auto get_single_height1 = [noisesize, &get_height1, &terrain_fluctuate_calc, &noise_altitude, &noise_fluctuate, &noise_terrain](int x, int z) -> int {
-            return std::min<int>(get_height1((noise_terrain[z * (noisesize << 1) + x] + 1.0f) * 0.5f) * terrain_fluctuate_calc((noise_fluctuate[z * (noisesize << 1) + x] + 1.0f) * 0.5f) + noise_altitude[z * (noisesize << 1) + x] * 20 + 64 - 0.001f, 245);
-        };
-        for (int x = 1; x < noisesize - 1; ++x) {
-            height1[0 * noisesize + x] = std::min({height1[0 * noisesize + x], get_single_height1(x << 1, 1), get_single_height1(x << 1 | 1, 1)});
-            height1[(noisesize - 1) * noisesize + x] = std::min({height1[(noisesize - 1) * noisesize + x], get_single_height1(x << 1, (noisesize << 1) - 2), get_single_height1(x << 1 | 1, (noisesize << 1) - 2)});
-        }
-        for (int z = 1; z < noisesize - 1; ++z) {
-            height1[z * noisesize + 0] = std::min({height1[z * noisesize + 0], get_single_height1(1, z << 1), get_single_height1(1, z << 1 | 1)});
-            height1[z * noisesize + (noisesize - 1)] = std::min({height1[z * noisesize + (noisesize - 1)], get_single_height1((noisesize << 1) - 2, z << 1), get_single_height1((noisesize << 1) - 2, z << 1 | 1)});
-        }
+    for (int z = 1; z < 17; ++z) {
+        height1[z * 18 + 0] = std::max(height1[z * 18 + 0] - (2 << detail), 0);
+        height1[z * 18 + 17] = std::max(height1[z * 18 + 17] - (2 << detail), 0);
+    }
+    for (int x = 1; x < 17; ++x) {
+        height1[0 * 18 + x] = std::max(height1[0 * 18 + x] - (2 << detail), 0);
+        height1[17 * 18 + x] = std::max(height1[17 * 18 + x] - (2 << detail), 0);
     }
     std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
     GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data[{p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}];
     std::vector<uint64_t> &sector_lod_vbo_idx = lod_vbo_idx[p];
-    sector_lod_vbo_idx.reserve(noisesize * noisesize);
-    for (int x = 0; x < noisesize - 2; ++x) {
-        for (int z = 0; z < noisesize - 2; ++z) {
+    sector_lod_vbo_idx.reserve(512);
+    for (int x = 0; x < 16; ++x) {
+        for (int z = 0; z < 16; ++z) {
             float nx = dx + (x << detail) + blocksize * 0.5f - 0.5f, nz = dy + (z << detail) + blocksize * 0.5f - 0.5f;
             float n = blocksize * 0.5f;
-            if (height1[(z + 1) * noisesize + (x + 1)] < 64) {
+            float bs = blocksize;
+            if (height1[(z + 1) * 18 + (x + 1)] < 64) {
                 // 水
                 float ny = 64.5f - 1.0f / 16.0f;
                 sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
                     nx - n, ny, nz - n, 0.0f, 0.0f, 9.0f, 15.0f * 7.0f + 3.0f,    // 向上的法线，亮度为15
-                    nx + n, ny, nz - n, 1.0f, 0.0f, 9.0f, 15.0f * 7.0f + 3.0f,
-                    nx + n, ny, nz + n, 1.0f, 1.0f, 9.0f, 15.0f * 7.0f + 3.0f,
-                    nx - n, ny, nz + n, 0.0f, 1.0f, 9.0f, 15.0f * 7.0f + 3.0f,
+                    nx - n, ny, nz + n, 0.0f, bs,   9.0f, 15.0f * 7.0f + 3.0f,
+                    nx + n, ny, nz + n, bs,   bs,   9.0f, 15.0f * 7.0f + 3.0f,
+                    nx + n, ny, nz - n, bs,   0.0f, 9.0f, 15.0f * 7.0f + 3.0f,
                 }));
-            } else {
-                float ny = height1[(z + 1) * noisesize + (x + 1)] + 0.5f;
-                int h2 = height2[(z + 1) * noisesize + (x + 1)];
-                // 顶面
-                float tex = h2 == 0 ? 4.0f : 0.0f;
+            }
+            float ny = height1[(z + 1) * 18 + (x + 1)] + 0.5f;
+            int h2 = height2[(z + 1) * 18 + (x + 1)];
+            // 顶面
+            float tex = h2 == 0 ? 4.0f : 0.0f;
+            sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                nx - n, ny, nz - n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 3.0f,    // 向上的法线，亮度为15
+                nx - n, ny, nz + n, 0.0f, bs,   tex, 15.0f * 7.0f + 3.0f,
+                nx + n, ny, nz + n, bs,   bs,   tex, 15.0f * 7.0f + 3.0f,
+                nx + n, ny, nz - n, bs,   0.0f, tex, 15.0f * 7.0f + 3.0f,
+            }));
+            // 侧面
+            // x+
+            int y = height1[(z + 1) * 18 + (x + 1)], neighbor = height1[(z + 1) * 18 + (x + 2)];
+            if (h2 >= 1 && y - neighbor >= 1) {
+                // 草方块侧面
                 sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                    nx - n, ny, nz - n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 3.0f,    // 向上的法线，亮度为15
-                    nx + n, ny, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 3.0f,
-                    nx + n, ny, nz + n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 3.0f,
-                    nx - n, ny, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 3.0f,
+                    nx + n, y - 0.5f, nz + n, 0.0f, 0.0f, 1.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y + 0.5f, nz + n, 0.0f, 1.0f, 1.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y + 0.5f, nz - n, bs,   1.0f, 1.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y - 0.5f, nz - n, bs,   0.0f, 1.0f, 15.0f * 7.0f + 1.0f,
                 }));
-                // 侧面
-                // x+
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 1) * noisesize + (x + 2)]; --y) {
-                    tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx + n, y + 0.5f, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 1.0f,
-                        nx + n, y - 0.5f, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 1.0f,
-                        nx + n, y - 0.5f, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 1.0f,
-                        nx + n, y + 0.5f, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 1.0f,
-                    }));
-                }
-                // x-
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 1) * noisesize + x]; --y) {
-                    tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx - n, y + 0.5f, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 2.0f,
-                        nx - n, y - 0.5f, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 2.0f,
-                        nx - n, y - 0.5f, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 2.0f,
-                        nx - n, y + 0.5f, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 2.0f,
-                    }));
-                }
-                // z+
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[(z + 2) * noisesize + (x + 1)]; --y) {
-                    tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx + n, y + 0.5f, nz + n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 5.0f,
-                        nx + n, y - 0.5f, nz + n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 5.0f,
-                        nx - n, y - 0.5f, nz + n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 5.0f,
-                        nx - n, y + 0.5f, nz + n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 5.0f,
-                    }));
-                }
-                // z-
-                for (int y = height1[(z + 1) * noisesize + (x + 1)]; y > height1[z * noisesize + (x + 1)]; --y) {
-                    tex = height1[(z + 1) * noisesize + (x + 1)] - y >= h2 ? 4.0f : (height1[(z + 1) * noisesize + (x + 1)] - y == 0 ? 1.0f : 2.0f);
-                    sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                        nx + n, y + 0.5f, nz - n, 0.0f, 1.0f, tex, 15.0f * 7.0f + 6.0f,
-                        nx + n, y - 0.5f, nz - n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
-                        nx - n, y - 0.5f, nz - n, 1.0f, 0.0f, tex, 15.0f * 7.0f + 6.0f,
-                        nx - n, y + 0.5f, nz - n, 1.0f, 1.0f, tex, 15.0f * 7.0f + 6.0f,
-                    }));
-                }
+            }
+            if (h2 >= 2 && y - neighbor >= 2) {
+                // 土块侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx + n, y + 0.5f - h2, nz + n, 0.0f, h2 - 1.0f, 2.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y - 0.5f,      nz + n, 0.0f, 0.0f,      2.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y - 0.5f,      nz - n, bs,   0.0f,      2.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y + 0.5f - h2, nz - n, bs,   h2 - 1.0f, 2.0f, 15.0f * 7.0f + 1.0f,
+                }));
+            }
+            if (y - neighbor > h2) {
+                // 石头侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx + n, neighbor + 0.5f, nz + n, 0.0f, float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y + 0.5f - h2,   nz + n, 0.0f, 0.0f,                     4.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, y + 0.5f - h2,   nz - n, bs,   0.0f,                     4.0f, 15.0f * 7.0f + 1.0f,
+                    nx + n, neighbor + 0.5f, nz - n, bs,   float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 1.0f,
+                }));
+            }
+            // x-
+            neighbor = height1[(z + 1) * 18 + x];
+            if (h2 >= 1 && y - neighbor >= 1) {
+                // 草方块侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx - n, y - 0.5f, nz - n, 0.0f, 0.0f, 1.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y + 0.5f, nz - n, 0.0f, 1.0f, 1.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y + 0.5f, nz + n, bs,   1.0f, 1.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y - 0.5f, nz + n, bs,   0.0f, 1.0f, 15.0f * 7.0f + 2.0f,
+                }));
+            }
+            if (h2 >= 2 && y - neighbor >= 2) {
+                // 土块侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx - n, y + 0.5f - h2, nz - n, 0.0f, h2 - 1.0f, 2.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y - 0.5f,      nz - n, 0.0f, 0.0f,      2.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y - 0.5f,      nz + n, bs,   0.0f,      2.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y + 0.5f - h2, nz + n, bs,   h2 - 1.0f, 2.0f, 15.0f * 7.0f + 2.0f,
+                }));
+            }
+            if (y - neighbor > h2) {
+                // 石头侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx - n, neighbor + 0.5f, nz - n, 0.0f, float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y + 0.5f - h2,   nz - n, 0.0f, 0.0f,                     4.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, y + 0.5f - h2,   nz + n, bs,   0.0f,                     4.0f, 15.0f * 7.0f + 2.0f,
+                    nx - n, neighbor + 0.5f, nz + n, bs,   float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 2.0f,
+                }));
+            }
+            /*
+            case 0: vertices = {x - n, y + n, z - n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, 3.0f}; break;    // y+
+            case 1: vertices = {x - n, y - n, z - n, x + n, y - n, z - n, x + n, y - n, z + n, x - n, y - n, z + n, 4.0f}; break;    // y-
+            case 2: vertices = {x - n, y - n, z - n, x - n, y + n, z - n, x - n, y + n, z + n, x - n, y - n, z + n, 2.0f}; break;    // x-
+            case 3: vertices = {x + n, y - n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, x + n, y - n, z - n, 1.0f}; break;    // x+
+            case 4: vertices = {x - n, y - n, z + n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y - n, z + n, 5.0f}; break;    // z+
+            case 5: vertices = {x + n, y - n, z - n, x + n, y + n, z - n, x - n, y + n, z - n, x - n, y - n, z - n, 6.0f}; break;    // z-
+            */
+            // z+
+            neighbor = height1[(z + 2) * 18 + (x + 1)];
+            if (h2 >= 1 && y - neighbor >= 1) {
+                // 草方块侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx - n, y - 0.5f, nz + n, 0.0f, 0.0f, 1.0f, 15.0f * 7.0f + 5.0f,
+                    nx - n, y + 0.5f, nz + n, 0.0f, 1.0f, 1.0f, 15.0f * 7.0f + 5.0f,
+                    nx + n, y + 0.5f, nz + n, bs,   1.0f, 1.0f, 15.0f * 7.0f + 5.0f,
+                    nx + n, y - 0.5f, nz + n, bs,   0.0f, 1.0f, 15.0f * 7.0f + 5.0f,
+                }));
+            }
+            if (h2 >= 2 && y - neighbor >= 2) {
+                // 土块侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx - n, y + 0.5f - h2, nz + n, 0.0f, h2 - 1.0f, 2.0f, 15.0f * 7.0f + 5.0f,
+                    nx - n, y - 0.5f,      nz + n, 0.0f, 0.0f,      2.0f, 15.0f * 7.0f + 5.0f,
+                    nx + n, y - 0.5f,      nz + n, bs,   0.0f,      2.0f, 15.0f * 7.0f + 5.0f,
+                    nx + n, y + 0.5f - h2, nz + n, bs,   h2 - 1.0f, 2.0f, 15.0f * 7.0f + 5.0f,
+                }));
+            }
+            if (y - neighbor > h2) {
+                // 石头侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx - n, neighbor + 0.5f, nz + n, 0.0f, float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 5.0f,
+                    nx - n, y + 0.5f - h2,   nz + n, 0.0f, 0.0f,                     4.0f, 15.0f * 7.0f + 5.0f,
+                    nx + n, y + 0.5f - h2,   nz + n, bs,   0.0f,                     4.0f, 15.0f * 7.0f + 5.0f,
+                    nx + n, neighbor + 0.5f, nz + n, bs,   float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 5.0f,
+                }));
+            }
+            // z-
+            neighbor = height1[z * 18 + (x + 1)];
+            if (h2 >= 1 && y - neighbor >= 1) {
+                // 草方块侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx + n, y - 0.5f, nz - n, 0.0f, 0.0f, 1.0f, 15.0f * 7.0f + 6.0f,
+                    nx + n, y + 0.5f, nz - n, 0.0f, 1.0f, 1.0f, 15.0f * 7.0f + 6.0f,
+                    nx - n, y + 0.5f, nz - n, bs,   1.0f, 1.0f, 15.0f * 7.0f + 6.0f,
+                    nx - n, y - 0.5f, nz - n, bs,   0.0f, 1.0f, 15.0f * 7.0f + 6.0f,
+                }));
+            }
+            if (h2 >= 2 && y - neighbor >= 2) {
+                // 土块侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx + n, y + 0.5f - h2, nz - n, 0.0f, h2 - 1.0f, 2.0f, 15.0f * 7.0f + 6.0f,
+                    nx + n, y - 0.5f,      nz - n, 0.0f, 0.0f,      2.0f, 15.0f * 7.0f + 6.0f,
+                    nx - n, y - 0.5f,      nz - n, bs,   0.0f,      2.0f, 15.0f * 7.0f + 6.0f,
+                    nx - n, y + 0.5f - h2, nz - n, bs,   h2 - 1.0f, 2.0f, 15.0f * 7.0f + 6.0f,
+                }));
+            }
+            if (y - neighbor > h2) {
+                // 石头侧面
+                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                    nx + n, neighbor + 0.5f, nz - n, 0.0f, float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 6.0f,
+                    nx + n, y + 0.5f - h2,   nz - n, 0.0f, 0.0f,                     4.0f, 15.0f * 7.0f + 6.0f,
+                    nx - n, y + 0.5f - h2,   nz - n, bs,   0.0f,                     4.0f, 15.0f * 7.0f + 6.0f,
+                    nx - n, neighbor + 0.5f, nz - n, bs,   float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 6.0f,
+                }));
             }
         }
     }
+    clock_t terrain_end = std::clock();
+    terrain_time += (double)(terrain_end - end_noise) / CLOCKS_PER_SEC;
     if (detail <= 3) {
         // 生成树木
         float tree_density;
         for (int x = 0; x < 16 << detail; ++x) {
             for (int z = 0; z < 16 << detail; ++z) {
-                switch (biome[(z >> detail) * (noisesize - 2) + (x >> detail)]) {
+                switch (biome[(z >> detail) * 16 + (x >> detail)]) {
                     case 0:  // plain
-                        tree_density = 0.0015f;
+                        tree_density = 0.0005f;
                         break;
                     case 1:  // mountain
                         tree_density = 0.005f;
@@ -1561,43 +1624,40 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                     case 2:  // forest
                         tree_density = 0.03f;
                         break;
-                    case 3:  // highland
-                        tree_density = 0.0005f;
-                        break;
                     default:
                         tree_density = 0.0f;
                 }
-                if (has_tree(dx + x, dy + z, tree_density) && height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)] >= 64 && height2[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)]) {
-                    int y = height1[((z >> detail) + 1) * noisesize + ((x >> detail) + 1)];
+                if ((detail <= 1 ? has_tree(dx + x, dy + z, tree_density) : hash2D(dx + x, dy + z, seed) > 1.0f - tree_density) && height1[((z >> detail) + 1) * 18 + ((x >> detail) + 1)] >= 64 && height2[((z >> detail) + 1) * 18 + ((x >> detail) + 1)]) {
+                    int y = height1[((z >> detail) + 1) * 18 + ((x >> detail) + 1)];
                     if (detail == 0) {
                         // 正常画树，一棵树15个面
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                         }));
                         // z+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                         }));
                         // 下面两层树叶
                         // y-
@@ -1682,31 +1742,31 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                         // 没有上下树叶之分，一棵树10个面
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                         }));
                         // z+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                             dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                             dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 1.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                         }));
                         // 树叶
                         // y-
@@ -1793,6 +1853,8 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
             }
         }
     }
+    clock_t tree_end = std::clock();
+    tree_time += (double)(tree_end - terrain_end) / CLOCKS_PER_SEC;
 }
 
 World::World(int seed_arg, int simulate_distance_arg, int lod_distance_arg) {

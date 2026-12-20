@@ -57,7 +57,7 @@ gamerule = {
 settings = {
     "gui_size": 2,
     "simulate_distance": 8,
-    "lod_distance": 2,
+    "lod_distance": 3,
 }
 
 def cube_vertices(x, y, z, n):
@@ -915,7 +915,7 @@ class Window(pyglet.window.Window):
         glMatrixMode(GL_MODELVIEW)
         glLoadIdentity()
 
-    def set_3d(self):
+    def set_3d(self, max_distance):
         """ Configure OpenGL to draw in 3d.
 
         """
@@ -925,7 +925,7 @@ class Window(pyglet.window.Window):
         glViewport(0, 0, max(1, viewport[0]), max(1, viewport[1]))
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
-        gluPerspective(100.0, width / float(height), 0.1, 16 * 256)
+        gluPerspective(100.0, width / float(height), 0.1, max_distance)
         glMatrixMode(GL_MODELVIEW)
         glLoadIdentity()
         x, y = self.rotation
@@ -937,7 +937,7 @@ class Window(pyglet.window.Window):
 
         """
         self.clear()
-        self.set_3d()
+        self.set_3d(settings["lod_distance"] ** 2 * 16 * 16 * 4)
         x, y, z = self.position
         y += 1.2
         if self.shift and not self.flying:
@@ -962,6 +962,7 @@ class Window(pyglet.window.Window):
         self.skybox_shader.unbind()
         glDepthMask(GL_TRUE)
         glTranslatef(-x, -y, -z)
+        camera_position = (x, y, z)
         sector = (int(self.position[0]) // 16, int(self.position[2]) // 16)
         x, y = 45, 60
         # y ranges from -90 to 90, or -pi/2 to pi/2, so m ranges from 0 to 1 and
@@ -983,8 +984,9 @@ class Window(pyglet.window.Window):
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D_ARRAY, tex_array_id)
         self.block_shader.bind(
-            u_render_distance=(float(256 * 16 - 16), ),
-            u_position=self.position, u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
+            u_render_distance=(float(settings["lod_distance"] ** 2 * 16 * 16 * 4), ),
+            u_position=camera_position,
+            u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
             u_player_sky_light=(player_sky_light, ),
             u_in_liquid=(float(int(intersect_blocks == 9)), ),
         )
@@ -994,8 +996,9 @@ class Window(pyglet.window.Window):
             glBindVertexArray(self.vao_id[key])
             glDrawArrays(GL_QUADS, 0, self.vbo_size[key])
         self.block_shader.bind(
-            u_render_distance=(float(256 * 16 - 16), ),
-            u_position=self.position, u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
+            u_render_distance=(float(settings["lod_distance"] ** 2 * 16 * 16 * 4), ),
+            u_position=camera_position,
+            u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
             u_player_sky_light=(player_sky_light, ),
             u_in_liquid=(float(int(intersect_blocks == 9)), ),
         )
