@@ -1,5 +1,6 @@
-#version 120
-varying vec3 v_vertex_pos;
+#version 330 core
+in vec3 v_vertex_pos;
+out vec4 color;
 uniform float u_player_sky_light;    // [0, 1]
 uniform float u_in_liquid;    // 0表示空气，1表示水
 int in_liquid;
@@ -20,5 +21,5 @@ void main() {
     in_liquid = int(floor(u_in_liquid + 0.5));
     float height = (90 - degrees(acos(dot(normalize(v_vertex_pos), vec3(0, 1, 0))))) / 90.0;
     float factor = clamp(height - 0.1, -1.0, 1.0);
-    gl_FragColor = get_sky_color(factor);
+    color = get_sky_color(factor);
 }

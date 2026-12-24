@@ -166,7 +166,7 @@ struct Sector {
     std::array<int, 16 * 16> data;
     std::array<int, 16 * 16> biome;
     mutable std::mutex vertex_data_struct_mutex;
-    GL_QUADS_vbo_data vertex_data_struct;
+    GL_QUADS_vbo_data vertex_data_struct, translucent_vbo;
     // 区块内方块坐标的index值(get_block_index)  之前的渲染状态
     // vector:面的id为索引，内容是VBO内的ID
     std::array<std::pair<uint64_t, std::vector<uint64_t>>, 16 * 256 * 16> shown;
@@ -259,9 +259,9 @@ private:
     FastNoise::SmartNode<> noise;
     FastNoise::SmartNode<> terrain_noise_generater;
     int seed;
-    boost::unordered_flat_map<Sector_pos, GL_QUADS_vbo_data, Sector_pos_hash> lod_vbo_data;
+    boost::unordered_flat_map<Sector_pos, GL_QUADS_vbo_data, Sector_pos_hash> lod_vbo_data, lod_translucent_vbo_data;
     boost::unordered_flat_map<Sector_pos, int, Sector_pos_hash> lod_vbo_cnt;    // 记录有多少个区块的lod数据使用这个位置的VBO
-    boost::unordered_flat_map<Sector_pos, std::vector<uint64_t>, Sector_pos_hash> lod_vbo_idx;
+    boost::unordered_flat_map<Sector_pos, std::vector<uint64_t>, Sector_pos_hash> lod_vbo_idx, lod_translucent_vbo_idx;
     mutable std::mutex lod_vbo_mutex;
 
     // 添加互斥锁，使用 recursive_mutex 允许同一个线程多次加锁
@@ -331,7 +331,9 @@ public:
     pybind11::tuple get_friction_and_resistance(int entity, double x, double y, double z) const;
     pybind11::tuple hit_test(double x, double y, double z, double dx, double dy, double dz, double max_distance) const;
     inline pybind11::tuple get_sector_vbo_data_ptr(int x, int y) const;
+    inline pybind11::tuple get_sector_translucent_vbo_data_ptr(int x, int y) const;
     inline pybind11::tuple get_lod_vbo_data_ptr(int x, int y);
+    inline pybind11::tuple get_lod_translucent_vbo_data_ptr(int x, int y);
     inline int get_brightness(int x, int y, int z) const;
     inline int get_max_height(int x, int z) const;
     inline void remove_lod_data(int x, int y);
@@ -342,9 +344,11 @@ struct Block_type {
     std::string_view name;
     uint16_t id;
     uint8_t light_attenuation;    // 光线通过此方块的衰减
+    uint8_t transparent_to_skylight;    // 若亮度为15的天空光照竖直射下，不会收到衰减
     uint8_t light;    // 方块本身的亮度（光源方块）
     std::vector<entity_box> block_entity_box;
     bool transparent;    // 是否透明
+    bool translucent;    // 是否半透明，如果半透明，使用Sector::translucent_vbo
     std::array<uint16_t, 6> texture;
     bool (*update_func)(World*, Block_pos);    // 方块更新函数
     uint16_t schedule_delay;    // 被放置/邻居变化时，多久后触发 update_func
@@ -418,16 +422,16 @@ bool water_update_func(World* self, Block_pos p) {
 }
 
 const Block_type block_types[] = {
-    {"block.minecraft.sector_not_loaded", 0, 1, 0, {}, false, {0, 0, 0, 0, 0, 0}, &empty_update_func, 0, 2, 2, 0},
-    {"block.minecraft.air", 1, 1, 0, {}, true,  {0, 0, 0, 0, 0, 0}, &empty_update_func, 0, 2, 2, 0},
-    {"block.minecraft.grass_block", 2, 15, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, {0, 2, 1, 1, 1, 1}, &empty_update_func, 0, 15, 15, 0},
-    {"block.minecraft.dirt", 3, 15, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, {2, 2, 2, 2, 2, 2}, &empty_update_func, 0, 15, 15, 0},
-    {"block.minecraft.stone", 4, 15, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, {4, 4, 4, 4, 4, 4}, &empty_update_func, 0, 15, 15, 0},
-    {"block.minecraft.bedrock", 5, 15, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, {3, 3, 3, 3, 3, 3}, &empty_update_func, 0, 15, 15, 0},
-    {"block.minecraft.oak_log", 6, 15, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, {5, 5, 6, 6, 6, 6}, &empty_update_func, 0, 15, 15, 0},
-    {"block.minecraft.oak_leaves", 7, 3, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, true, {7, 7, 7, 7, 7, 7}, &empty_update_func, 0, 15, 15, 0},
-    {"block.minecraft.glowstone", 8, 15, 15, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, {8, 8, 8, 8, 8, 8}, &empty_update_func, 0, 15, 15, 0},
-    {"block.minecraft.water", 9, 1, 0, {}, true, {9, 9, 9, 9, 9, 9}, &water_update_func, 4, 15, 30, 0},    // data为0时为水源，data>=7时不再传播，特别地，data=8时表示由上而下流下的水，可以传播8格但不是水源
+    {"block.minecraft.sector_not_loaded", 0, 1, false, 0, {}, false, false, {0, 0, 0, 0, 0, 0}, &empty_update_func, 0, 2, 2, 0},
+    {"block.minecraft.air", 1, 1, true, 0, {}, true, false, {0, 0, 0, 0, 0, 0}, &empty_update_func, 0, 2, 2, 0},
+    {"block.minecraft.grass_block", 2, 15, false, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, false, {0, 2, 1, 1, 1, 1}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.dirt", 3, 15, false, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, false, {2, 2, 2, 2, 2, 2}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.stone", 4, 15, false, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, false, {4, 4, 4, 4, 4, 4}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.bedrock", 5, 15, false, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, false, {3, 3, 3, 3, 3, 3}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.oak_log", 6, 15, false, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, false, {5, 5, 6, 6, 6, 6}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.oak_leaves", 7, 3, false, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, true, false, {7, 7, 7, 7, 7, 7}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.glowstone", 8, 15, false, 15, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, false, {8, 8, 8, 8, 8, 8}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.water", 9, 1, true, 0, {}, true, true, {9, 9, 9, 9, 9, 9}, &water_update_func, 4, 15, 30, 0},    // data为0时为水源，data>=7时不再传播，特别地，data=8时表示由上而下流下的水，可以传播8格但不是水源
 };
 
 struct hashless_functions {
@@ -587,13 +591,17 @@ void World::process_sector_thread() {
                 Sector_pos vbo_pos{now.x >> (old_detail + 2) << (old_detail + 2), now.y >> (old_detail + 2) << (old_detail + 2)};
                 lod_vbo_cnt.at(vbo_pos) -= 1;
                 {
-                    GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at(vbo_pos);
+                    GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data.at(vbo_pos), &sector_translucent_lod_vbo_data = lod_translucent_vbo_data.at(vbo_pos);
                     std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
                     for (uint64_t idx : lod_vbo_idx.at(now)) {
                         sector_lod_vbo_data.erase(idx);
                     }
+                    for (uint64_t idx : lod_translucent_vbo_idx.at(now)) {
+                        sector_translucent_lod_vbo_data.erase(idx);
+                    }
                 }
                 lod_vbo_idx.erase(now);
+                lod_translucent_vbo_idx.erase(now);
                 need_update_remove.insert(vbo_pos);
                 if (lod_vbo_cnt.at(vbo_pos) == 0) {
                     lod_vbo_cnt.erase(vbo_pos);
@@ -636,6 +644,7 @@ void World::process_sector_thread() {
 inline void World::remove_lod_data(int x, int y) {
     std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
     lod_vbo_data.erase({x, y});
+    lod_translucent_vbo_data.erase({x, y});
 }
 
 void World::init_sectors() {
@@ -739,10 +748,8 @@ void World::generate_sector(int dx, int dy) {
             }
             if (h1 < 64) {
                 // std::fill(sector->blocks.begin() + get_block_index(x, h1 + 1, z), sector->blocks.begin() + get_block_index(x, 64, z) + 1, Block{9, (0 << 4) + 0, 0});
-                uint8_t light = 15;
                 for (int y = 64; y > h1; --y) {
-                    if (light) light -= 1;
-                    sector->blocks[get_block_index(x, y, z)] = Block{9, uint8_t((light << 4) + 0u), 0};
+                    sector->blocks[get_block_index(x, y, z)] = Block{9, uint8_t((15u << 4) + 0u), 0};
                 }
                 h1 = 64;
             }
@@ -978,11 +985,12 @@ void World::check_exposed_blocks(int dx, int dy) {
         change_width = std::bit_width(shown);
         sector->shown[index].second.resize(change_width);
         std::array<float, 4 * 7> vertex_texture_data;
+        GL_QUADS_vbo_data &vbo = block_types[hf.find_block({x, y, z})->id].translucent ? sector->translucent_vbo : sector->vertex_data_struct;
         for (uint16_t i = 0; i != change_width; ++i) {
             mask = 1ull << i;
             if (shown & mask) {
                 this->get_tex_array_data(Block_pos{x, y, z}, i, vertex_texture_data, hf);
-                sector->shown[index].second[i] = sector->vertex_data_struct.add(vertex_texture_data);
+                sector->shown[index].second[i] = vbo.add(vertex_texture_data);
             }
         }
         sector->shown[index].first = shown;
@@ -1007,14 +1015,15 @@ void World::check_exposed_blocks(int dx, int dy) {
         change_width = std::bit_width(shown ^ sector->shown[index].first);
         sector->shown[index].second.resize(std::max(std::bit_width(sector->shown[index].first), std::bit_width(shown)));
         std::array<float, 4 * 7> vertex_texture_data;
+        GL_QUADS_vbo_data &vbo = block_types[hf.find_block({x, y, z})->id].translucent ? sector->translucent_vbo : sector->vertex_data_struct;
         for (uint16_t i = 0; i != change_width; ++i) {
             mask = 1ull << i;
             if ((shown & mask) != (sector->shown[index].first & mask)) {
                 if (shown & mask) {
                     this->get_tex_array_data(Block_pos{x, y, z}, i, vertex_texture_data, hf);
-                    sector->shown[index].second[i] = sector->vertex_data_struct.add(vertex_texture_data);
+                    sector->shown[index].second[i] = vbo.add(vertex_texture_data);
                 } else {
-                    sector->vertex_data_struct.erase(sector->shown[index].second[i]);
+                    vbo.erase(sector->shown[index].second[i]);
                 }
             }
         }
@@ -1146,7 +1155,7 @@ std::vector<Block_pos> World::calc_light(int x, int y, int z) {
             tmp_light = std::max<uint8_t>(tmp_light, neighbor->light & 240);
         }
         final_light = tmp_light - std::min<uint8_t>(tmp_light, 16 * block_types[find_block(now)->id].light_attenuation);
-        if (now.y == 255 || (find_block(now)->id == 1 && find_block(now + Block_pos{0, 1, 0})->id == 1 && (find_block(now + Block_pos{0, 1, 0})->light & 240) == 240)) {
+        if (now.y == 255 || (block_types[find_block(now)->id].transparent_to_skylight && block_types[find_block(now + Block_pos{0, 1, 0})->id].transparent_to_skylight && (find_block(now + Block_pos{0, 1, 0})->light & 240) == 240)) {
             final_light = 240;
         }
         if ((find_block(now)->light & 240) != final_light) {
@@ -1228,19 +1237,20 @@ void World::update_shown(int x, int y, int z, uint64_t shown, bool force_update)
     }
     std::array<float, 4 * 7> vertex_texture_data;
     std::lock_guard<std::mutex> mtx(sector->vertex_data_struct_mutex);
+    GL_QUADS_vbo_data &vbo = block_types[sector->blocks[get_block_index(x, y, z)].id].translucent ? sector->translucent_vbo : sector->vertex_data_struct;
     for (uint16_t i = 0; i != change_width; ++i) {
         mask = 1ull << i;
         if (force_update) {
             if (shown & mask) {
                 get_tex_array_data(Block_pos{x, y, z}, i, vertex_texture_data);
-                sector->vertex_data_struct.change_data(sector->shown[index].second[i], vertex_texture_data);
+                vbo.change_data(sector->shown[index].second[i], vertex_texture_data);
             }
         } else if ((shown & mask) != (sector->shown[index].first & mask)) {
             if (shown & mask) {
                 get_tex_array_data(Block_pos{x, y, z}, i, vertex_texture_data);
-                sector->shown[index].second[i] = sector->vertex_data_struct.add(vertex_texture_data);
+                sector->shown[index].second[i] = vbo.add(vertex_texture_data);
             } else {
-                sector->vertex_data_struct.erase(sector->shown[index].second[i]);
+                vbo.erase(sector->shown[index].second[i]);
             }
         }
     }
@@ -1453,7 +1463,8 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
     }
     std::lock_guard<std::mutex> lock_lod_vbo(lod_vbo_mutex);
     GL_QUADS_vbo_data &sector_lod_vbo_data = lod_vbo_data[{p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}];
-    std::vector<uint64_t> &sector_lod_vbo_idx = lod_vbo_idx[p];
+    GL_QUADS_vbo_data &sector_lod_translucent_vbo_data = lod_translucent_vbo_data[{p.x >> (detail + 2) << (detail + 2), p.y >> (detail + 2) << (detail + 2)}];
+    std::vector<uint64_t> &sector_lod_vbo_idx = lod_vbo_idx[p], &sector_lod_translucent_vbo_idx = lod_translucent_vbo_idx[p];
     sector_lod_vbo_idx.reserve(512);
     for (int x = 0; x < 16; ++x) {
         for (int z = 0; z < 16; ++z) {
@@ -1463,7 +1474,7 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
             if (height1[(z + 1) * 18 + (x + 1)] < 64) {
                 // 水
                 float ny = 64.5f - 1.0f / 16.0f;
-                sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
+                sector_lod_translucent_vbo_idx.push_back(sector_lod_translucent_vbo_data.add({
                     nx - n, ny, nz - n, 0.0f, 0.0f, 9.0f, 15.0f * 7.0f + 3.0f,    // 向上的法线，亮度为15
                     nx - n, ny, nz + n, 0.0f, bs,   9.0f, 15.0f * 7.0f + 3.0f,
                     nx + n, ny, nz + n, bs,   bs,   9.0f, 15.0f * 7.0f + 3.0f,
@@ -2152,9 +2163,20 @@ inline pybind11::tuple World::get_sector_vbo_data_ptr(int x, int y) const {
     return pybind11::make_tuple(reinterpret_cast<uintptr_t>(world.at({x, y})->vertex_data_struct.get_data_ptr(0)), world.at({x, y})->vertex_data_struct.size());
 }
 
+inline pybind11::tuple World::get_sector_translucent_vbo_data_ptr(int x, int y) const {
+    std::lock_guard<std::recursive_mutex> lock_world(world_mutex);
+    // 第一个是指针，第二个是长度
+    return pybind11::make_tuple(reinterpret_cast<uintptr_t>(world.at({x, y})->translucent_vbo.get_data_ptr(0)), world.at({x, y})->translucent_vbo.size());
+}
+
 inline pybind11::tuple World::get_lod_vbo_data_ptr(int x, int y) {
     // 第一个是指针，第二个是长度
     return pybind11::make_tuple(reinterpret_cast<uintptr_t>(lod_vbo_data.at({x, y}).get_data_ptr(0)), lod_vbo_data.at({x, y}).size());
+}
+
+inline pybind11::tuple World::get_lod_translucent_vbo_data_ptr(int x, int y) {
+    // 第一个是指针，第二个是长度
+    return pybind11::make_tuple(reinterpret_cast<uintptr_t>(lod_translucent_vbo_data.at({x, y}).get_data_ptr(0)), lod_translucent_vbo_data.at({x, y}).size());
 }
 
 inline int World::get_brightness(int x, int y, int z) const {
@@ -2188,6 +2210,8 @@ PYBIND11_MODULE(MCworld, m) {
         .def("add_operation",                               &World::add_operation)
         .def("get_sector_vbo_data_ptr",                     &World::get_sector_vbo_data_ptr)
         .def("get_lod_vbo_data_ptr",                        &World::get_lod_vbo_data_ptr)
+        .def("get_lod_translucent_vbo_data_ptr",            &World::get_lod_translucent_vbo_data_ptr)
+        .def("get_sector_translucent_vbo_data_ptr",         &World::get_sector_translucent_vbo_data_ptr)
         .def("lock_sector_vertex_data_struct_mutex",        &World::lock_sector_vertex_data_struct_mutex)
         .def("unlock_sector_vertex_data_struct_mutex",      &World::unlock_sector_vertex_data_struct_mutex)
         .def("lock_lod_vbo_mutex",                          &World::lock_lod_vbo_mutex)

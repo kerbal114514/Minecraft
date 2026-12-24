@@ -9,6 +9,7 @@ import importlib
 import pyglet
 from pyglet.gl import *
 from pyglet.window import key, mouse
+from pyglm import glm
 
 from MCworld import World
 
@@ -196,13 +197,17 @@ class Shader:
         for key in uniform_args:
             word = uniform_args[key]
             if len(word) == 1:
-                glUniform1f(self.uniform_args_loc[key], *word)
+                func = glUniform1f if type(word[0]) == float else glUniform1i
+                func(self.uniform_args_loc[key], *word)
             elif len(word) == 2:
-                glUniform1f(self.uniform_args_loc[key], *word)
+                func = glUniform2f if type(word[0]) == float else glUniform2i
+                func(self.uniform_args_loc[key], *word)
             elif len(word) == 3:
-                glUniform3f(self.uniform_args_loc[key], *word)
+                func = glUniform3f if type(word[0]) == float else glUniform3i
+                func(self.uniform_args_loc[key], *word)
             elif len(word) == 4:
-                glUniform4f(self.uniform_args_loc[key], *word)
+                func = glUniform4f if type(word[0]) == float else glUniform4i
+                func(self.uniform_args_loc[key], *word)
 
     def unbind(self):
         glUseProgram(0)
@@ -283,14 +288,54 @@ with open("Shaders/block_vertex_shader.glsl") as f:
     block_vertex_shader_code = f.read()
 with open("Shaders/block_fragment_shader.glsl") as f:
     block_fragment_shader_code = f.read()
+with open("Shaders/translucent_block_fragment_shader.glsl") as f:
+    translucent_block_fragment_shader_code = f.read()
 with open("Shaders/skybox_vertex_shader.glsl") as f:
     skybox_vertex_shader_code = f.read()
 with open("Shaders/skybox_fragment_shader.glsl") as f:
     skybox_fragment_shader_code = f.read()
+with open("Shaders/translucent_blend_vertex_shader.glsl") as f:
+    translucent_blend_vertex_shader_code = f.read()
+with open("Shaders/translucent_blend_fragment_shader.glsl") as f:
+    translucent_blend_fragment_shader_code = f.read()
 
 entity_id = {
     "entity.minecraft.player": 0,
 }
+
+def get_mvp(pos1, pos2, size, nearest, fathest):
+    model = glm.mat4(1.0)
+    view = glm.lookAt(glm.vec3(*pos1), glm.vec3(*pos2), glm.vec3(0, 1, 0))
+    proj = glm.perspective(glm.radians(100.0), size[0] / size[1], nearest, fathest)
+    mvp = proj * view * model
+    return mvp
+
+class VBO:
+    def __init__(self, vertices: tuple, attr_len: tuple):
+        self.vao = GLuint(0)
+        self.vbo = GLuint(0)
+        glGenVertexArrays(1, ctypes.byref(self.vao))
+        glGenBuffers(1, ctypes.byref(self.vbo))
+        glBindVertexArray(self.vao)
+        glBindBuffer(GL_ARRAY_BUFFER, self.vbo)
+        glBufferData(GL_ARRAY_BUFFER, ctypes.sizeof(GLfloat) * len(vertices), (GLfloat * len(vertices))(*vertices), GL_STATIC_DRAW)
+        offset = 0
+        for i in range(len(attr_len)):
+            glEnableVertexAttribArray(i)
+            glVertexAttribPointer(i, attr_len[i], GL_FLOAT, GL_FALSE, attr_len[i] * ctypes.sizeof(GLfloat), ctypes.c_void_p(offset * 4))
+            offset += attr_len[i]
+        glBindVertexArray(0)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        self.size = len(vertices) // offset
+
+    def __del__(self):
+        glDeleteVertexArrays(1, ctypes.byref(self.vao))
+        glDeleteBuffers(1, ctypes.byref(self.vbo))
+
+    def draw(self, mode: GLenum):
+        glBindVertexArray(self.vao)
+        glDrawArrays(mode, 0, self.size)
+        glBindVertexArray(0)
 
 class Window(pyglet.window.Window):
     def __init__(self, *args, **kw):
@@ -306,7 +351,7 @@ class Window(pyglet.window.Window):
         # right, and 0 otherwise.
         # 按键
         self.strafe = [0, 0]
-        self.position = (0, 180, 0)
+        self.position = (0.0, 180.0, 0.0)
         self.flying = False
         self.delta = [0, 0, 0]
         # First element is rotation of the player in the x-z plane (ground
@@ -352,17 +397,54 @@ class Window(pyglet.window.Window):
         }
         # 着色器
         self.block_shader = Shader(block_vertex_shader_code, block_fragment_shader_code,
-                                   "u_render_distance", "u_position", "u_light_direction", "u_player_sky_light", "u_in_liquid")
-        self.skybox_shader = Shader(skybox_vertex_shader_code, skybox_fragment_shader_code, "u_player_sky_light", "u_in_liquid")
+                                   "u_texture_array", "u_render_distance", "u_position", "u_light_direction", "u_player_sky_light", "u_in_liquid", "u_mvp")
+        self.translucent_block_shader = Shader(block_vertex_shader_code, translucent_block_fragment_shader_code,
+                                   "u_texture_array", "u_render_distance", "u_position", "u_light_direction", "u_player_sky_light", "u_in_liquid", "u_mvp")
+        self.skybox_shader = Shader(skybox_vertex_shader_code, skybox_fragment_shader_code, "u_player_sky_light", "u_in_liquid", "u_mvp")
+        self.translucent_blend_shader = Shader(translucent_blend_vertex_shader_code, translucent_blend_fragment_shader_code, "opaque", "accum", "revealage")
         # VBO id
-        self.vbo_id = {}
-        self.vao_id = {}
-        self.vbo_size = {}
-        self.vbo_reserve_size = {}
-        self.lod_vbo_id = {}
-        self.lod_vao_id = {}
-        self.lod_vbo_size = {}
-        self.lod_vbo_reserve_size = {}
+        self.vbo_id, self.vao_id, self.vbo_size, self.vbo_reserve_size = {}, {}, {}, {}
+        self.translucent_vbo_id, self.translucent_vao_id, self.translucent_vbo_size, self.translucent_vbo_reserve_size = {}, {}, {}, {}
+        self.lod_vbo_id, self.lod_vao_id, self.lod_vbo_size, self.lod_vbo_reserve_size = {}, {}, {}, {}
+        self.lod_translucent_vbo_id, self.lod_translucent_vao_id, self.lod_translucent_vbo_size, self.lod_translucent_vbo_reserve_size = {}, {}, {}, {}
+        # FBO
+        self.fbo = GLuint()
+        glGenFramebuffers(1, ctypes.byref(self.fbo))
+        glBindFramebuffer(GL_FRAMEBUFFER, self.fbo)
+        self.color_bit = GLuint()
+        glGenTextures(1, ctypes.byref(self.color_bit))
+        glBindTexture(GL_TEXTURE_2D, self.color_bit)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.color_bit, 0)
+        self.depth_bit = GLuint()
+        glGenTextures(1, ctypes.byref(self.depth_bit))
+        glBindTexture(GL_TEXTURE_2D, self.depth_bit)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, self.depth_bit, 0)
+
+        self.translucent_fbo = GLuint()
+        glGenFramebuffers(1, ctypes.byref(self.translucent_fbo))
+        glBindFramebuffer(GL_FRAMEBUFFER, self.translucent_fbo)
+        self.translucent_color_bit_accum = GLuint()
+        glGenTextures(1, ctypes.byref(self.translucent_color_bit_accum))
+        glBindTexture(GL_TEXTURE_2D, self.translucent_color_bit_accum)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.translucent_color_bit_accum, 0)
+        self.translucent_color_bit_revealage = GLuint()
+        glGenTextures(1, ctypes.byref(self.translucent_color_bit_revealage))
+        glBindTexture(GL_TEXTURE_2D, self.translucent_color_bit_revealage)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, self.translucent_color_bit_revealage, 0)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, self.depth_bit, 0)
+        glDrawBuffers(2, (GLenum * 2)(GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1))
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+
+        glBindTexture(GL_TEXTURE_2D, 0)
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
         # 函数字典
         self.functions = {"update_vbo_data": self.update_vbo_data, "set_schedule": self.set_schedule, "init_done": self.init_done,
                           "update_lod_data": self.update_lod_data, "remove_lod_data": self.remove_lod_data,
@@ -376,7 +458,11 @@ class Window(pyglet.window.Window):
             vertex.extend((x1, y - 16, z1, x1, y + 16, z1, x2, y + 16, z2, x2, y - 16, z2))
         vertex.extend((x - 16, y - 16, z - 16, x - 16, y - 16, z + 16, x + 16, y - 16, z + 16, x + 16, y - 16, z - 16))
         vertex.extend((x - 16, y + 16, z - 16, x - 16, y + 16, z + 16, x + 16, y + 16, z + 16, x + 16, y + 16, z - 16))
-        self.sky_box = pyglet.graphics.vertex_list(len(vertex) // 3, ("v3f", vertex))
+        self.sky_box = VBO(tuple(vertex), (3, ))
+
+        # 生成全屏矩形的顶点数据
+        self.fullscreen_vbo = VBO((0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0), (2, ))
+
         self.inventory = []    # 二维数组，[0][x]是物品栏，[1-3][x]是背包，[4][x]备用，x: 1-9
         for i in range(5):
             self.inventory.append([None, "item.minecraft.null", "item.minecraft.null", "item.minecraft.null", "item.minecraft.null",\
@@ -437,6 +523,28 @@ class Window(pyglet.window.Window):
         glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(6 * 4))
         glBindVertexArray(0)
         glBindBuffer(GL_ARRAY_BUFFER, 0)
+
+        vbo_id = GLuint(0)
+        vao_id = GLuint(0)
+        glGenBuffers(1, ctypes.byref(vbo_id))
+        glGenVertexArrays(1, ctypes.byref(vao_id))
+        self.translucent_vbo_id[(x, y)] = vbo_id
+        self.translucent_vao_id[(x, y)] = vao_id
+        self.translucent_vbo_reserve_size[(x, y)] = 0
+        glBindVertexArray(vao_id)
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
+        # a_pos (location 0)
+        glEnableVertexAttribArray(0)
+        # a_tex_coords (location 1)
+        glEnableVertexAttribArray(1)
+        # draw_flag (location 2)
+        glEnableVertexAttribArray(2)
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(0 * 4))
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(3 * 4))
+        glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(6 * 4))
+        glBindVertexArray(0)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+
         self.update_vbo_data(x, y)
 
     def hide_sector(self, x, y):
@@ -446,6 +554,13 @@ class Window(pyglet.window.Window):
         del self.vao_id[(x, y)]
         del self.vbo_size[(x, y)]
         del self.vbo_reserve_size[(x, y)]
+
+        glDeleteBuffers(1, self.translucent_vbo_id[(x, y)])
+        glDeleteVertexArrays(1, self.translucent_vao_id[(x, y)])
+        del self.translucent_vbo_id[(x, y)]
+        del self.translucent_vao_id[(x, y)]
+        del self.translucent_vbo_size[(x, y)]
+        del self.translucent_vbo_reserve_size[(x, y)]
 
     def update_vbo_data(self, x, y):
         vbo_id = self.vbo_id[(x, y)]
@@ -465,6 +580,23 @@ class Window(pyglet.window.Window):
         glBindBuffer(GL_ARRAY_BUFFER, 0)
         self.vbo_size[(x, y)] = data[1] // 7
 
+        vbo_id = self.translucent_vbo_id[(x, y)]
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
+        self.world.lock_sector_vertex_data_struct_mutex(x, y)
+        #print(f"\n\n{(x, y)}\n\n")
+        data = self.world.get_sector_translucent_vbo_data_ptr(x, y)
+        data_ptr = ctypes.cast(data[0], ctypes.POINTER(GLfloat))
+        if (data[1] > self.translucent_vbo_reserve_size[(x, y)]):
+            self.translucent_vbo_reserve_size[(x, y)] = int(data[1] * 1.2)
+            glBufferData(GL_ARRAY_BUFFER, self.translucent_vbo_reserve_size[(x, y)] * ctypes.sizeof(GLfloat), None, GL_DYNAMIC_DRAW)
+        elif (data[1] * 1.5 < self.translucent_vbo_reserve_size[(x, y)]):
+            self.translucent_vbo_reserve_size[(x, y)] = int(data[1] * 1.2)
+            glBufferData(GL_ARRAY_BUFFER, self.translucent_vbo_reserve_size[(x, y)] * ctypes.sizeof(GLfloat), None, GL_DYNAMIC_DRAW)
+        glBufferSubData(GL_ARRAY_BUFFER, 0, data[1] * ctypes.sizeof(GLfloat), data_ptr)
+        self.world.unlock_sector_vertex_data_struct_mutex(x, y)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        self.translucent_vbo_size[(x, y)] = data[1] // 7
+
     def update_lod_data(self, x, y):
         if (x, y) not in self.lod_vbo_id:
             vbo_id = GLuint(0)
@@ -474,6 +606,27 @@ class Window(pyglet.window.Window):
             self.lod_vbo_id[(x, y)] = vbo_id
             self.lod_vao_id[(x, y)] = vao_id
             self.lod_vbo_reserve_size[(x, y)] = 0
+            glBindVertexArray(vao_id)
+            glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
+            # a_pos (location 0)
+            glEnableVertexAttribArray(0)
+            # a_tex_coords (location 1)
+            glEnableVertexAttribArray(1)
+            # draw_flag (location 2)
+            glEnableVertexAttribArray(2)
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(0 * 4))
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(3 * 4))
+            glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, ctypes.sizeof(GLfloat) * 7, ctypes.c_void_p(6 * 4))
+            glBindVertexArray(0)
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+
+            vbo_id = GLuint(0)
+            vao_id = GLuint(0)
+            glGenBuffers(1, ctypes.byref(vbo_id))
+            glGenVertexArrays(1, ctypes.byref(vao_id))
+            self.lod_translucent_vbo_id[(x, y)] = vbo_id
+            self.lod_translucent_vao_id[(x, y)] = vao_id
+            self.lod_translucent_vbo_reserve_size[(x, y)] = 0
             glBindVertexArray(vao_id)
             glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
             # a_pos (location 0)
@@ -504,6 +657,23 @@ class Window(pyglet.window.Window):
         glBindBuffer(GL_ARRAY_BUFFER, 0)
         self.lod_vbo_size[(x, y)] = data[1] // 7
 
+        vbo_id = self.lod_translucent_vbo_id[(x, y)]
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_id)
+        #print(f"\n\n{(x, y)}\n\n")
+        self.world.lock_lod_vbo_mutex()
+        data = self.world.get_lod_translucent_vbo_data_ptr(x, y)
+        data_ptr = ctypes.cast(data[0], ctypes.POINTER(GLfloat))
+        if (data[1] > self.lod_translucent_vbo_reserve_size[(x, y)]):
+            self.lod_translucent_vbo_reserve_size[(x, y)] = int(data[1] * 1.2)
+            glBufferData(GL_ARRAY_BUFFER, self.lod_translucent_vbo_reserve_size[(x, y)] * ctypes.sizeof(GLfloat), None, GL_DYNAMIC_DRAW)
+        elif (data[1] * 1.5 < self.lod_translucent_vbo_reserve_size[(x, y)]):
+            self.lod_translucent_vbo_reserve_size[(x, y)] = int(data[1] * 1.2)
+            glBufferData(GL_ARRAY_BUFFER, self.lod_translucent_vbo_reserve_size[(x, y)] * ctypes.sizeof(GLfloat), None, GL_DYNAMIC_DRAW)
+        glBufferSubData(GL_ARRAY_BUFFER, 0, data[1] * ctypes.sizeof(GLfloat), data_ptr)
+        self.world.unlock_lod_vbo_mutex()
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        self.lod_translucent_vbo_size[(x, y)] = data[1] // 7
+
     def remove_lod_data(self, x, y):
         glDeleteBuffers(1, self.lod_vbo_id[(x, y)])
         glDeleteVertexArrays(1, self.lod_vao_id[(x, y)])
@@ -511,6 +681,13 @@ class Window(pyglet.window.Window):
         del self.lod_vao_id[(x, y)]
         del self.lod_vbo_size[(x, y)]
         del self.lod_vbo_reserve_size[(x, y)]
+
+        glDeleteBuffers(1, self.lod_translucent_vbo_id[(x, y)])
+        glDeleteVertexArrays(1, self.lod_translucent_vao_id[(x, y)])
+        del self.lod_translucent_vbo_id[(x, y)]
+        del self.lod_translucent_vao_id[(x, y)]
+        del self.lod_translucent_vbo_size[(x, y)]
+        del self.lod_translucent_vbo_reserve_size[(x, y)]
         self.world.remove_lod_data(x, y)
 
     def set_exclusive_mouse(self, exclusive):
@@ -751,7 +928,7 @@ class Window(pyglet.window.Window):
             m = 0.2
             x, y = self.rotation
             x, y = x + dx * m, y + dy * m
-            y = max(-90, min(90, y))
+            y = max(-89.9, min(89.9, y))
             self.rotation = (x, y)
 
     def on_mouse_scroll(self, *args):
@@ -896,6 +1073,17 @@ class Window(pyglet.window.Window):
         for key in self.buttons.keys():
             self.buttons[key].replace(width // 2 + self.buttons_offset[key][0] * gs, height // 2 + self.buttons_offset[key][1] * gs, 240 * gs, 20 * gs, ("Consolas", 6 * gs))
 
+        # FBO
+        glBindTexture(GL_TEXTURE_2D, self.color_bit)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
+        glBindTexture(GL_TEXTURE_2D, self.depth_bit)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, None)
+        glBindTexture(GL_TEXTURE_2D, self.translucent_color_bit_accum)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA, GL_HALF_FLOAT, None)
+        glBindTexture(GL_TEXTURE_2D, self.translucent_color_bit_revealage)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, width, height, 0, GL_RGBA, GL_HALF_FLOAT, None)
+        glBindTexture(GL_TEXTURE_2D, 0)
+
     def on_deactivate(self):
         if self.level == "normal":
             self.set_exclusive_mouse(False)
@@ -931,6 +1119,11 @@ class Window(pyglet.window.Window):
         x, y = self.rotation
         glRotatef(x, 0, 1, 0)
         glRotatef(-y, math.cos(math.radians(x)), 0, math.sin(math.radians(x)))
+        x, y, z = self.position
+        y += 1.2
+        if self.shift and not self.flying:
+            y -= 0.5
+        glTranslatef(-x, -y, -z)
 
     def on_draw(self):
         """ Called by pyglet to draw the canvas.
@@ -953,15 +1146,18 @@ class Window(pyglet.window.Window):
         self.last_player_sky_light = player_sky_light
         intersect_blocks = self.world.get_intersect_block(x, y, z)
         # 绘制天空
+        glBindFramebuffer(GL_FRAMEBUFFER, self.fbo)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         glDepthMask(GL_FALSE)
         self.skybox_shader.bind(
             u_player_sky_light=(player_sky_light, ),
             u_in_liquid=(float(int(intersect_blocks == 9)), ),
         )
+        mvp = get_mvp((0, 0, 0), self.get_sight_vector(), (self.width, self.height), 0.1, 100)
+        glUniformMatrix4fv(self.skybox_shader.uniform_args_loc["u_mvp"], 1, GL_FALSE, glm.value_ptr(mvp))
         self.sky_box.draw(GL_QUADS)
         self.skybox_shader.unbind()
         glDepthMask(GL_TRUE)
-        glTranslatef(-x, -y, -z)
         camera_position = (x, y, z)
         sector = (int(self.position[0]) // 16, int(self.position[2]) // 16)
         x, y = 45, 60
@@ -980,39 +1176,92 @@ class Window(pyglet.window.Window):
             tmp = 1 / dy
         if (dz >= dy and dz >= dx):
             tmp = 1 / dz
+        light_direction = (dx * tmp, dy * tmp, dz * tmp)
         # 绑定纹理
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D_ARRAY, tex_array_id)
         self.block_shader.bind(
+            u_texture_array=(0, ),
             u_render_distance=(float(settings["lod_distance"] ** 2 * 16 * 16 * 4), ),
             u_position=camera_position,
-            u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
+            u_light_direction=light_direction,
             u_player_sky_light=(player_sky_light, ),
-            u_in_liquid=(float(int(intersect_blocks == 9)), ),
+            u_in_liquid=(int(intersect_blocks == 9), ),
         )
+        x, y, z = camera_position
+        dx, dy, dz = self.get_sight_vector()
+        mvp = get_mvp(camera_position, (x + dx, y + dy, z + dz), (self.width, self.height), 0.1, settings["lod_distance"] ** 2 * 16 * 16 * 4)
+        glUniformMatrix4fv(self.block_shader.uniform_args_loc["u_mvp"], 1, GL_FALSE, glm.value_ptr(mvp))
         glDepthFunc(GL_LEQUAL)
         # 渲染实际的区块
+        # 先渲染到一个FBO中，用于WBOIT混合
+        # 不透明方块
         for key in self.vao_id:
             glBindVertexArray(self.vao_id[key])
             glDrawArrays(GL_QUADS, 0, self.vbo_size[key])
-        self.block_shader.bind(
-            u_render_distance=(float(settings["lod_distance"] ** 2 * 16 * 16 * 4), ),
-            u_position=camera_position,
-            u_light_direction=(dx * tmp, dy * tmp, dz * tmp),
-            u_player_sky_light=(player_sky_light, ),
-            u_in_liquid=(float(int(intersect_blocks == 9)), ),
-        )
         # 渲染lod假区块
         for key in self.lod_vao_id:
             glBindVertexArray(self.lod_vao_id[key])
             glDrawArrays(GL_QUADS, 0, self.lod_vbo_size[key])
-        glBindVertexArray(0)
-        glBindTexture(GL_TEXTURE_2D_ARRAY, 0)
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
         self.block_shader.unbind()
+
+        # 半透明方块
+        # Weighted Blended Order-Independent Transparency
+        """
+        RGB = Σ (FragColor.rgb * FragColor.a * Weight)
+        Alpha = Σ (FragColor.a * Weight)
+        R = Π (1 - FragColor.a)    背景（不透明部分）最终可见的比例
+        FinalColor = (translucent.rgb / translucent.a) * (1 - R) + background * R
+        """
+        glDepthMask(GL_FALSE)
+        glBindFramebuffer(GL_FRAMEBUFFER, self.translucent_fbo)
+        glClearBufferfv(GL_COLOR, 0, (GLfloat * 4)(0.0, 0.0, 0.0, 0.0))
+        glClearBufferfv(GL_COLOR, 1, (GLfloat * 4)(1.0, 0.0, 0.0, 0.0))
+        glBlendFunci(0, GL_ONE, GL_ONE)
+        glBlendFunci(1, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA)
+        self.translucent_block_shader.bind(
+            u_texture_array=(0, ),
+            u_render_distance=(float(settings["lod_distance"] ** 2 * 16 * 16 * 4), ),
+            u_position=camera_position,
+            u_light_direction=light_direction,
+            u_player_sky_light=(player_sky_light, ),
+            u_in_liquid=(int(intersect_blocks == 9), ),
+        )
+        glUniformMatrix4fv(self.translucent_block_shader.uniform_args_loc["u_mvp"], 1, GL_FALSE, glm.value_ptr(mvp))
+        for key in self.translucent_vao_id:
+            glBindVertexArray(self.translucent_vao_id[key])
+            glDrawArrays(GL_QUADS, 0, self.translucent_vbo_size[key])
+        for key in self.lod_translucent_vao_id:
+            glBindVertexArray(self.lod_translucent_vao_id[key])
+            glDrawArrays(GL_QUADS, 0, self.lod_translucent_vbo_size[key])
+        self.translucent_block_shader.unbind()
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+        # 混合透明部分
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, self.color_bit)
+        glActiveTexture(GL_TEXTURE1)
+        glBindTexture(GL_TEXTURE_2D, self.translucent_color_bit_accum)
+        glActiveTexture(GL_TEXTURE2)
+        glBindTexture(GL_TEXTURE_2D, self.translucent_color_bit_revealage)
+        self.translucent_blend_shader.bind(opaque=(0, ), accum=(1, ), revealage=(2, ))
+        self.fullscreen_vbo.draw(GL_QUADS)
+        self.translucent_blend_shader.unbind()
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+        glDepthMask(GL_TRUE)
+
         self.draw_focused_block()
+
         glDepthFunc(GL_LESS)
         self.set_2d()
+        glColor4f(1.0, 1.0, 1.0, 1.0)
         glEnable(GL_TEXTURE_2D)
+
         glBindTexture(GL_TEXTURE_2D, gui_texture_id)
         self.inventory_gui.draw(GL_QUADS)
         gs = settings["gui_size"]
