@@ -18,12 +18,11 @@ const vec3 normals[7] = vec3[](
     vec3(0.0, 0.0, 1.0),
     vec3(0.0, 0.0, -1.0)
 );
-const bool transparent[11] = bool[](false, false, false, false, false, false, false, true, false, true, false);
 void main() {
     int compressed = int(floor(a_compressed + 0.5));
     int normal = compressed % 7;
     int texture_idx = int(floor(a_tex_coords.z + 0.5f));
-    if (normal >= 1 && (transparent[texture_idx] || dot(normals[normal], u_position - a_pos) >= 0))
+    if (normal >= 1)
         gl_Position = u_mvp * vec4(a_pos, 1.0);
     else
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);

@@ -25,9 +25,6 @@ vec4 get_sky_color(float factor) {
         final_color = mix(horizonColor, skyColor, sin(factor * 5 * 3.1415926535 / 2) / 2 + 0.5);
     return vec4(final_color.rgb * u_player_sky_light, final_color.a);
 }
-float getw() {
-    return 1.0;
-}
 void main() {
     float render_distance = u_render_distance;
     if (u_in_liquid == 1) render_distance = 32.0;
@@ -42,6 +39,7 @@ void main() {
         color = mix(get_sky_color(factor), color, (render_distance - v_distance) / 8.0);
     }
     color = clamp(color, vec4(0.0, 0.0, 0.0, 0.0), vec4(1.0, 1.0, 1.0, 1.0));
-    FragColorAccum = vec4(color.rgb * color.a * getw(), color.a * getw());
+    float w = brightness * v_brightness * 100.0;
+    FragColorAccum = vec4(color.rgb * color.a * w, color.a * w);
     FragColorRevealage = vec4(color.a, 0.0, 0.0, color.a);
 }

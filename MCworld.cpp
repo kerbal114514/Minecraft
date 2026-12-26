@@ -23,7 +23,6 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
-#include <ctime>
 
 struct Sector_pos {
     int x, y;
@@ -432,6 +431,8 @@ const Block_type block_types[] = {
     {"block.minecraft.oak_leaves", 7, 3, false, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, true, false, {7, 7, 7, 7, 7, 7}, &empty_update_func, 0, 15, 15, 0},
     {"block.minecraft.glowstone", 8, 15, false, 15, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, false, false, {8, 8, 8, 8, 8, 8}, &empty_update_func, 0, 15, 15, 0},
     {"block.minecraft.water", 9, 1, true, 0, {}, true, true, {9, 9, 9, 9, 9, 9}, &water_update_func, 4, 15, 30, 0},    // data为0时为水源，data>=7时不再传播，特别地，data=8时表示由上而下流下的水，可以传播8格但不是水源
+    {"block.minecraft.glass", 10, 1, true, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, true, false, {11, 11, 11, 11, 11, 11}, &empty_update_func, 0, 15, 15, 0},
+    {"block.minecraft.red_stained_glass", 11, 1, true, 0, {entity_box{-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}}, true, true, {12, 12, 12, 12, 12, 12}, &empty_update_func, 0, 15, 15, 0},
 };
 
 struct hashless_functions {
@@ -508,7 +509,6 @@ Block *World::find_block(int x, int y, int z) const {
 inline Block *World::find_block(Block_pos p) const {
     return find_block(p.x, p.y, p.z);
 }
-double noise_time = 0.0, terrain_time = 0.0, tree_time = 0.0;
 
 void World::process_sector_thread() {
     Sector_pos player_sector, now;
@@ -637,7 +637,6 @@ void World::process_sector_thread() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
-    printf("noise: %lf terrain: %lf tree: %lf\n", noise_time, terrain_time, tree_time);
     --running_threads;
 }
 
@@ -904,18 +903,14 @@ template<typename F> inline uint64_t exposed_invisible_block(const F&, int, int,
 template<typename F> uint64_t exposed_solid_block(const F &find_block, int x, int y, int z) {
     uint64_t res = 0ull;
     Block_pos p = {x, y, z};
-    Block *cur = find_block(p), *neighbor;
-    for (int i = 0, dx, dy, dz; i < 6; ++i) {
-        dx = FACES[i].x, dy = FACES[i].y, dz = FACES[i].z;
+    Block *neighbor;
+    for (int i = 0, dy; i < 6; ++i) {
+        dy = FACES[i].y;
         neighbor = find_block(p + FACES[i]);
         // 同样的透明方块之间的面一个隐藏，一个显示
         if (y + dy >= 256) {
             res |= (1ull << i);
-        } else if (block_types[cur->id].transparent && (!block_types[neighbor->id].transparent)) {
-            res |= (1ull << i);
-        } else if (block_types[neighbor->id].transparent && neighbor->id != cur->id) {
-            res |= (1ull << i);
-        } else if (block_types[neighbor->id].transparent && neighbor->id == cur->id && (dx == 1 || dy == 1 || dz == 1)) {
+        } else if (block_types[neighbor->id].transparent) {
             res |= (1ull << i);
         }
     }
@@ -931,12 +926,28 @@ template<typename F> uint64_t exposed_water(const F &find_block, int x, int y, i
         neighbor = find_block(p + FACES[i]);
         if (y + dy < 0 || y + dy >= 256) {
             res |= (1ull << i);
-        } else if (neighbor->id == 1) {
+        } else if (neighbor->id != 9 && block_types[neighbor->id].transparent) {
             res |= (1ull << i);
         }
     }
     if (find_block(p)->data != 0 && find_block(p)->data != 8) {
         res |= 1ull;
+    }
+    return res;
+}
+
+template<typename F> uint64_t exposed_glass(const F &find_block, int x, int y, int z) {
+    uint64_t res = 0ull;
+    Block_pos p = {x, y, z};
+    Block *cur = find_block(p), *neighbor;
+    for (int i = 0, dy; i < 6; ++i) {
+        dy = FACES[i].y;
+        neighbor = find_block(p + FACES[i]);
+        if (y + dy >= 256) {
+            res |= (1ull << i);
+        } else if (block_types[neighbor->id].transparent && neighbor->id != cur->id) {
+            res |= (1ull << i);
+        }
     }
     return res;
 }
@@ -954,6 +965,8 @@ template<typename F> uint64_t World::exposed(int x, int y, int z, const F& find_
         &exposed_solid_block<F>,        // 7
         &exposed_solid_block<F>,        // 8
         &exposed_water<F>,              // 9
+        &exposed_glass<F>,              // 10
+        &exposed_glass<F>,              // 11
     };
     return table[find_block_func({x, y, z})->id](find_block_func, x, y, z);
 }
@@ -1271,8 +1284,8 @@ template<typename F> void get_vertex_data_normal_block(const F& find_block, Bloc
     constexpr float n = 0.5;
     // 纹理(0, 0)是左下角
     switch (face_index) {
-        case 0: vertices = {x - n, y + n, z - n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, 3.0f}; break;    // y+
-        case 1: vertices = {x - n, y - n, z - n, x + n, y - n, z - n, x + n, y - n, z + n, x - n, y - n, z + n, 4.0f}; break;    // y-
+        case 0: vertices = {x - n, y + n, z - n, x + n, y + n, z - n, x + n, y + n, z + n, x - n, y + n, z + n, 3.0f}; break;    // y+
+        case 1: vertices = {x - n, y - n, z - n, x - n, y - n, z + n, x + n, y - n, z + n, x + n, y - n, z - n, 4.0f}; break;    // y-
         case 2: vertices = {x - n, y - n, z - n, x - n, y + n, z - n, x - n, y + n, z + n, x - n, y - n, z + n, 2.0f}; break;    // x-
         case 3: vertices = {x + n, y - n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, x + n, y - n, z - n, 1.0f}; break;    // x+
         case 4: vertices = {x - n, y - n, z + n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y - n, z + n, 5.0f}; break;    // z+
@@ -1324,8 +1337,8 @@ template<typename F> void get_vertex_data_water(const F& find_block, Block_pos p
     float airheightmm = std::max((power00 + power0m + powerm0 + powermm) / float(iswater00 + iswater0m + iswaterm0 + iswatermm) / 8.0f + 1.0f / 16.0f, 0.0f);
     float airheightm1 = std::max((power00 + power01 + powerm0 + powerm1) / float(iswater00 + iswater01 + iswaterm0 + iswaterm1) / 8.0f + 1.0f / 16.0f, 0.0f);
     switch (face_index) {
-        case 0: vertices = {x - n, y + n - airheightmm, z - n, x - n, y + n - airheightm1, z + n, x + n, y + n - airheight11, z + n, x + n, y + n - airheight1m, z - n, 3.0f}; break;    // top
-        case 1: vertices = {x - n, y - n, z - n, x + n, y - n, z - n, x + n, y - n, z + n, x - n, y - n, z + n, 4.0f}; break;    // bottom
+        case 0: vertices = {x - n, y + n - airheightmm, z - n, x + n, y + n - airheight1m, z - n, x + n, y + n - airheight11, z + n, x - n, y + n - airheightm1, z + n, 3.0f}; break;    // top
+        case 1: vertices = {x - n, y - n, z - n, x - n, y - n, z + n, x + n, y - n, z + n, x + n, y - n, z - n, 4.0f}; break;    // bottom
         case 2: vertices = {x - n, y - n, z - n, x - n, y - n, z + n, x - n, y + n - airheightm1, z + n, x - n, y + n - airheightmm, z - n, 2.0f}; break;    // left
         case 3: vertices = {x + n, y - n, z + n, x + n, y - n, z - n, x + n, y + n - airheight1m, z - n, x + n, y + n - airheight11, z + n, 1.0f}; break;    // right
         case 4: vertices = {x - n, y - n, z + n, x + n, y - n, z + n, x + n, y + n - airheight11, z + n, x - n, y + n - airheightm1, z + n, 5.0f}; break;    // front
@@ -1365,6 +1378,8 @@ template<typename F> inline void World::get_tex_array_data(Block_pos p, int face
         &get_vertex_data_normal_block<F>,    // 7
         &get_vertex_data_normal_block<F>,    // 8
         &get_vertex_data_water<F>,           // 9
+        &get_vertex_data_normal_block<F>,    // 10
+        &get_vertex_data_normal_block<F>,    // 11
     };
     table[find_block_func(p)->id](find_block_func, p, face_index, res);
 }
@@ -1407,13 +1422,10 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
     std::array<int, 18 * 18> height1, height2;
     Sector_pos p{dx, dy};
     dx *= 16, dy *= 16;
-    clock_t start_noise = std::clock();
     noise->GenUniformGrid2D(noise_altitude.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, 18, 18, 0.05f * blocksize, 0.05f * blocksize, seed);
     noise->GenUniformGrid2D(noise_fluctuate.data(), (dx - blocksize) * 0.05f, (dy - blocksize) * 0.05f, 18, 18, 0.05f * blocksize, 0.05f * blocksize, seed + 1);
     terrain_noise_generater->GenUniformGrid2D(noise_terrain.data(), (dx - blocksize), (dy - blocksize), 18, 18, blocksize, blocksize, seed);
     noise->GenUniformGrid2D(noise_tree_density.data(), dx * 0.2f, dy * 0.2f, 16, 16, 0.2f * blocksize, 0.2f * blocksize, seed + 2);
-    clock_t end_noise = std::clock();
-    noise_time += (double)(end_noise - start_noise) / CLOCKS_PER_SEC;
     for (int z = 1; z < 17; ++z) {
         for (int x = 1; x < 17; ++x) {
             biome[(z - 1) * 16 + (x - 1)] = get_biome(noise_altitude[z * 18 + x], noise_fluctuate[z * 18 + x], noise_tree_density[(z - 1) * 16 + (x - 1)]);
@@ -1476,9 +1488,9 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                 float ny = 64.5f - 1.0f / 16.0f;
                 sector_lod_translucent_vbo_idx.push_back(sector_lod_translucent_vbo_data.add({
                     nx - n, ny, nz - n, 0.0f, 0.0f, 9.0f, 15.0f * 7.0f + 3.0f,    // 向上的法线，亮度为15
-                    nx - n, ny, nz + n, 0.0f, bs,   9.0f, 15.0f * 7.0f + 3.0f,
+                    nx + n, ny, nz - n, 0.0f, bs,   9.0f, 15.0f * 7.0f + 3.0f,
                     nx + n, ny, nz + n, bs,   bs,   9.0f, 15.0f * 7.0f + 3.0f,
-                    nx + n, ny, nz - n, bs,   0.0f, 9.0f, 15.0f * 7.0f + 3.0f,
+                    nx - n, ny, nz + n, bs,   0.0f, 9.0f, 15.0f * 7.0f + 3.0f,
                 }));
             }
             float ny = height1[(z + 1) * 18 + (x + 1)] + 0.5f;
@@ -1487,9 +1499,9 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
             float tex = h2 == 0 ? 4.0f : 0.0f;
             sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
                 nx - n, ny, nz - n, 0.0f, 0.0f, tex, 15.0f * 7.0f + 3.0f,    // 向上的法线，亮度为15
-                nx - n, ny, nz + n, 0.0f, bs,   tex, 15.0f * 7.0f + 3.0f,
+                nx + n, ny, nz - n, 0.0f, bs,   tex, 15.0f * 7.0f + 3.0f,
                 nx + n, ny, nz + n, bs,   bs,   tex, 15.0f * 7.0f + 3.0f,
-                nx + n, ny, nz - n, bs,   0.0f, tex, 15.0f * 7.0f + 3.0f,
+                nx - n, ny, nz + n, bs,   0.0f, tex, 15.0f * 7.0f + 3.0f,
             }));
             // 侧面
             // x+
@@ -1550,14 +1562,6 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                     nx - n, neighbor + 0.5f, nz + n, bs,   float(y - h2 - neighbor), 4.0f, 15.0f * 7.0f + 2.0f,
                 }));
             }
-            /*
-            case 0: vertices = {x - n, y + n, z - n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, 3.0f}; break;    // y+
-            case 1: vertices = {x - n, y - n, z - n, x + n, y - n, z - n, x + n, y - n, z + n, x - n, y - n, z + n, 4.0f}; break;    // y-
-            case 2: vertices = {x - n, y - n, z - n, x - n, y + n, z - n, x - n, y + n, z + n, x - n, y - n, z + n, 2.0f}; break;    // x-
-            case 3: vertices = {x + n, y - n, z + n, x + n, y + n, z + n, x + n, y + n, z - n, x + n, y - n, z - n, 1.0f}; break;    // x+
-            case 4: vertices = {x - n, y - n, z + n, x - n, y + n, z + n, x + n, y + n, z + n, x + n, y - n, z + n, 5.0f}; break;    // z+
-            case 5: vertices = {x + n, y - n, z - n, x + n, y + n, z - n, x - n, y + n, z - n, x - n, y - n, z - n, 6.0f}; break;    // z-
-            */
             // z+
             neighbor = height1[(z + 2) * 18 + (x + 1)];
             if (h2 >= 1 && y - neighbor >= 1) {
@@ -1618,8 +1622,6 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
             }
         }
     }
-    clock_t terrain_end = std::clock();
-    terrain_time += (double)(terrain_end - end_noise) / CLOCKS_PER_SEC;
     if (detail <= 3) {
         // 生成树木
         float tree_density;
@@ -1644,53 +1646,53 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                         // 正常画树，一棵树15个面
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                         }));
                         // z+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                         }));
                         // 下面两层树叶
                         // y-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
                         }));
                         // y+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
                         }));
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
@@ -1708,98 +1710,98 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 4.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 4.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
                         }));
                         // 上面两层树叶
                         // y+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
                         }));
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 2.0f,
                         }));
                         // z+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z + 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z + 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z + 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z + 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 5.0f,
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 1.5f, y + 4.5f, dy + z - 1.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 1.5f, y + 6.5f, dy + z - 1.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 1.5f, y + 6.5f, dy + z - 1.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 1.5f, y + 4.5f, dy + z - 1.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
                         }));
                     } else if (detail == 1) {
                         // 没有上下树叶之分，一棵树10个面
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 2.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 2.0f,
                         }));
                         // z+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z + 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z + 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z + 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 5.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z + 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 5.0f,
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 0.5f, dy + z - 0.5f, 0.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 0.5f, y + 2.5f, dy + z - 0.5f, 0.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 2.5f, dy + z - 0.5f, 1.0f, 0.0f, 6.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 0.5f, y + 0.5f, dy + z - 0.5f, 1.0f, 2.0f, 6.0f, 15.0f * 7.0f + 6.0f,
                         }));
                         // 树叶
                         // y-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 4.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 4.0f,
                         }));
                         // y+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
                         }));
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
@@ -1817,26 +1819,26 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 2.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 2.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
                         }));
                     } else {
                         // 只画树叶，一棵树5个面
                         // y+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 3.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 3.0f,
                         }));
                         // x+
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
-                            dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 0.5f, dy + z + 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z + 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 1.0f,
+                            dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 1.0f,
                         }));
                         // x-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
@@ -1854,18 +1856,16 @@ void World::generate_lod_data(int dx, int dy, const int detail) {
                         }));
                         // z-
                         sector_lod_vbo_idx.push_back(sector_lod_vbo_data.add({
-                            dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
-                            dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 0.5f, dy + z - 2.5f, 0.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x + 2.5f, y + 6.5f, dy + z - 2.5f, 0.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 6.5f, dy + z - 2.5f, 1.0f, 0.0f, 10.0f, 15.0f * 7.0f + 6.0f,
+                            dx + x - 2.5f, y + 0.5f, dy + z - 2.5f, 1.0f, 1.0f, 10.0f, 15.0f * 7.0f + 6.0f,
                         }));
                     }
                 }
             }
         }
     }
-    clock_t tree_end = std::clock();
-    tree_time += (double)(tree_end - terrain_end) / CLOCKS_PER_SEC;
 }
 
 World::World(int seed_arg, int simulate_distance_arg, int lod_distance_arg) {
